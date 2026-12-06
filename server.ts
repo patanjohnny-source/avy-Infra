@@ -622,6 +622,16 @@ export { ErrorOverlay, createHotContext, injectQuery, removeStyle, updateStyle }
     });
   } else {
     const distDir = path.resolve(__dirname, 'dist');
+    const distIndexPath = path.join(distDir, 'index.html');
+    if (!fs.existsSync(distIndexPath)) {
+      console.log('[startup] dist/index.html not found in production mode. Building client bundle...');
+      try {
+        const { build } = await import('vite');
+        await build({ root: __dirname });
+      } catch (buildErr) {
+        console.error('[startup] Automatic Vite build failed:', buildErr);
+      }
+    }
     app.use(
       express.static(distDir, {
         setHeaders: (res, filePath) => {
