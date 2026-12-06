@@ -1,31 +1,47 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   CalendarCheck,
+  ChevronLeft,
+  ChevronRight,
   Eye,
   MessageSquare,
   Printer,
   ReceiptIndianRupee,
+  Trash2,
   Wallet,
   X,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { getTodayIso } from '../data/seedData';
 import type { WhatsappMessagePayload } from '../types/avy';
-import { canViewEmployeeFixedSalary } from '../utils/authAccess';
+import { canViewEmployeeFixedSalary, isAdminSession } from '../utils/authAccess';
 import {
   ATTENDANCE_STATUS_LABELS,
   computeIndividualEmployeePaymentDetails,
+  computePayrollPeriodRange,
   formatINR,
   formatPaymentSummaryWhatsappMessage,
+  listAvailablePayrollYears,
+  shiftPayrollPeriodAnchor,
+  type PayrollPeriodMode,
 } from '../utils/payroll';
 import {
   ImageProofLightboxModal,
   type ProofLightboxPayload,
 } from './ImageProofLightboxModal';
+import {
+  PayrollEntryDeleteConfirmModal,
+  type PendingPayrollDeleteTarget,
+} from './PayrollEntryDeleteConfirmModal';
 
 interface IndividualPaymentDetailsModalProps {
   employeeId: string | null;
   initialPeriodStart?: string;
   initialPeriodEnd?: string;
+  initialPeriodMode?: PayrollPeriodMode;
+  initialAnchorDate?: string;
+  initialYearMonth?: string;
+  initialYear?: string;
   onClose: () => void;
   onTriggerWhatsapp?: (payload: WhatsappMessagePayload) => void;
 }
@@ -34,6 +50,10 @@ export function IndividualPaymentDetailsModal({
   employeeId,
   initialPeriodStart = '',
   initialPeriodEnd = '',
+  initialPeriodMode,
+  initialAnchorDate,
+  initialYearMonth,
+  initialYear,
   onClose,
   onTriggerWhatsapp,
 }: IndividualPaymentDetailsModalProps) {
@@ -44,13 +64,77 @@ export function IndividualPaymentDetailsModal({
     attendance,
     advances,
     settlements,
+    deleteAdvance,
+    deleteSettlement,
+    deleteAttendanceRecord,
   } = useStore();
+  const isAdmin = isAdminSession(session);
   const hideSalary = !canViewEmployeeFixedSalary(session);
 
-  const [periodStart, setPeriodStart] = useState(initialPeriodStart);
-  const [periodEnd, setPeriodEnd] = useState(initialPeriodEnd);
+  const today = getTodayIso();
+  const [periodMode, setPeriodMode] = useState<PayrollPeriodMode>(
+    initialPeriodMode || (initialPeriodStart || initialPeriodEnd ? 'custom' : 'all')
+  );
+  const [anchorDate, setAnchorDate] = useState(initialAnchorDate || initialPeriodStart || today);
+  const [periodMonth, setPeriodMonth] = useState(
+    initialYearMonth || (initialPeriodStart ? initialPeriodStart.slice(0, 7) : today.slice(0, 7))
+  );
+  const [periodYear, setPeriodYear] = useState(
+    initialYear || (initialPeriodStart ? initialPeriodStart.slice(0, 4) : today.slice(0, 4))
+  );
+  const [customStart, setCustomStart] = useState(initialPeriodStart);
+  const [customEnd, setCustomEnd] = useState(initialPeriodEnd);
   const [activeTab, setActiveTab] = useState<'advances' | 'attendance' | 'settlements'>('advances');
   const [proofLightbox, setProofLightbox] = useState<ProofLightboxPayload | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<PendingPayrollDeleteTarget | null>(null);
+
+  useEffect(() => {
+    if (!employeeId) return;
+    setPeriodMode(initialPeriodMode || (initialPeriodStart || initialPeriodEnd ? 'custom' : 'all'));
+    setAnchorDate(initialAnchorDate || initialPeriodStart || today);
+    setPeriodMonth(
+      initialYearMonth || (initialPeriodStart ? initialPeriodStart.slice(0, 7) : today.slice(0, 7))
+    );
+    setPeriodYear(
+      initialYear || (initialPeriodStart ? initialPeriodStart.slice(0, 4) : today.slice(0, 4))
+    );
+    setCustomStart(initialPeriodStart);
+    setCustomEnd(initialPeriodEnd);
+    setPendingDelete(null);
+  }, [
+    employeeId,
+    initialPeriodMode,
+    initialAnchorDate,
+    initialYearMonth,
+    initialYear,
+    initialPeriodStart,
+    initialPeriodEnd,
+    today,
+  ]);
+
+  const availableYears = useMemo(
+    () =>
+      listAvailablePayrollYears({
+        attendance,
+        advances,
+        settlements,
+        anchorYear: periodYear,
+      }),
+    [attendance, advances, settlements, periodYear]
+  );
+
+  const periodRange = useMemo(
+    () =>
+      computePayrollPeriodRange({
+        mode: periodMode,
+        anchorDate,
+        yearMonth: periodMonth,
+        year: periodYear,
+        customStart,
+        customEnd,
+      }),
+    [periodMode, anchorDate, periodMonth, periodYear, customStart, customEnd]
+  );
 
   const employee = useMemo(
     () => employees.find((e) => e.id === employeeId) || null,
@@ -65,21 +149,29 @@ export function IndividualPaymentDetailsModal({
       advances,
       settlements,
       dateRange:
-        periodStart || periodEnd
-          ? { start: periodStart || undefined, end: periodEnd || undefined }
+        periodRange.start || periodRange.end
+          ? { start: periodRange.start, end: periodRange.end }
           : undefined,
     });
-  }, [employee, attendance, advances, settlements, periodStart, periodEnd]);
+  }, [employee, attendance, advances, settlements, periodRange.start, periodRange.end]);
 
   if (!employeeId || !employee || !details) return null;
 
   const { summary, attendanceEntries, advanceEntries, settlementEntries, categoryTotals } =
     details;
   const companyName = companyProfile?.companyName || 'AVY INFRA';
-  const periodLabel =
-    periodStart || periodEnd
-      ? `${periodStart || 'Start'} to ${periodEnd || 'Today'}`
-      : 'All Recorded Days';
+  const periodLabel = periodRange.label;
+  const canAdminDelete = isAdmin && !hideSalary;
+
+  const handleConfirmDelete = async (target: PendingPayrollDeleteTarget) => {
+    if (target.kind === 'advance') {
+      await deleteAdvance(target.id);
+    } else if (target.kind === 'settlement') {
+      await deleteSettlement(target.id);
+    } else if (target.kind === 'attendance' && target.date && target.employeeId) {
+      await deleteAttendanceRecord(target.date, target.employeeId);
+    }
+  };
 
   return (
     <div
@@ -157,49 +249,192 @@ export function IndividualPaymentDetailsModal({
 
         {/* Body */}
         <div className="p-6 space-y-5 overflow-y-auto flex-1">
-          {/* Date Filter Bar */}
-          <div className="flex flex-wrap items-end justify-between gap-3 bg-slate-50 border border-slate-200 rounded-md p-3">
-            <div className="flex flex-wrap items-end gap-3">
-              <div>
-                <label htmlFor="ind-start" className="block text-[11px] font-medium text-slate-600 mb-0.5">
-                  From Date
-                </label>
-                <input
-                  id="ind-start"
-                  type="date"
-                  value={periodStart}
-                  onChange={(e) => setPeriodStart(e.target.value)}
-                  className="px-2.5 py-1 text-xs font-mono bg-white border border-slate-300 rounded"
-                />
+          {/* Period Switcher: All-Time / Weekly / Monthly / Yearly / Custom */}
+          <div className="bg-slate-50 border border-slate-200 rounded-md p-3 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex flex-wrap items-center gap-1 p-0.5 bg-white border border-slate-200 rounded-md">
+                {(
+                  [
+                    { id: 'all', label: 'All-Time' },
+                    { id: 'weekly', label: 'Weekly' },
+                    { id: 'monthly', label: 'Monthly' },
+                    { id: 'yearly', label: 'Yearly' },
+                    { id: 'custom', label: 'Custom Dates' },
+                  ] as const
+                ).map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setPeriodMode(m.id)}
+                    aria-pressed={periodMode === m.id}
+                    className={`px-2.5 py-1 text-xs font-semibold rounded ${
+                      periodMode === m.id
+                        ? 'bg-slate-900 text-white'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                ))}
               </div>
-              <div>
-                <label htmlFor="ind-end" className="block text-[11px] font-medium text-slate-600 mb-0.5">
-                  To Date
-                </label>
-                <input
-                  id="ind-end"
-                  type="date"
-                  value={periodEnd}
-                  onChange={(e) => setPeriodEnd(e.target.value)}
-                  className="px-2.5 py-1 text-xs font-mono bg-white border border-slate-300 rounded"
-                />
+              <div className="text-xs font-mono text-slate-600">
+                Showing: <strong className="text-slate-900">{periodLabel}</strong>
               </div>
-              {(periodStart || periodEnd) && (
+            </div>
+
+            {periodMode !== 'all' && (
+              <div className="flex flex-wrap items-center gap-2">
+                {(periodMode === 'weekly' || periodMode === 'monthly' || periodMode === 'yearly') && (
+                  <button
+                    type="button"
+                    aria-label={`Previous ${periodMode} period`}
+                    onClick={() => {
+                      const next = shiftPayrollPeriodAnchor({
+                        mode: periodMode,
+                        anchorDate,
+                        yearMonth: periodMonth,
+                        year: periodYear,
+                        delta: -1,
+                      });
+                      setAnchorDate(next.anchorDate);
+                      setPeriodMonth(next.yearMonth);
+                      setPeriodYear(next.year);
+                    }}
+                    className="p-1.5 text-slate-700 bg-white border border-slate-300 rounded hover:bg-slate-100"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                  </button>
+                )}
+
+                {periodMode === 'weekly' && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label htmlFor="ind-week-anchor" className="text-[11px] font-medium text-slate-600">
+                      Week containing:
+                    </label>
+                    <input
+                      id="ind-week-anchor"
+                      type="date"
+                      value={anchorDate}
+                      onChange={(e) => {
+                        const d = e.target.value || today;
+                        setAnchorDate(d);
+                        setPeriodMonth(d.slice(0, 7));
+                        setPeriodYear(d.slice(0, 4));
+                      }}
+                      className="px-2.5 py-1 text-xs font-mono bg-white border border-slate-300 rounded"
+                    />
+                  </div>
+                )}
+
+                {periodMode === 'monthly' && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label htmlFor="ind-month" className="text-[11px] font-medium text-slate-600">
+                      Month:
+                    </label>
+                    <input
+                      id="ind-month"
+                      type="month"
+                      value={periodMonth}
+                      onChange={(e) => {
+                        const ym = e.target.value || today.slice(0, 7);
+                        setPeriodMonth(ym);
+                        setPeriodYear(ym.slice(0, 4));
+                        setAnchorDate(`${ym}-01`);
+                      }}
+                      className="px-2.5 py-1 text-xs font-mono bg-white border border-slate-300 rounded"
+                    />
+                  </div>
+                )}
+
+                {periodMode === 'yearly' && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label htmlFor="ind-year" className="text-[11px] font-medium text-slate-600">
+                      Year:
+                    </label>
+                    <select
+                      id="ind-year"
+                      value={periodYear}
+                      onChange={(e) => {
+                        const yr = e.target.value;
+                        setPeriodYear(yr);
+                        setPeriodMonth(`${yr}-${periodMonth.slice(5, 7) || '01'}`);
+                        setAnchorDate(`${yr}-01-01`);
+                      }}
+                      className="px-2.5 py-1 text-xs font-mono bg-white border border-slate-300 rounded"
+                    >
+                      {availableYears.map((yr) => (
+                        <option key={yr} value={yr}>
+                          {yr}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {(periodMode === 'weekly' || periodMode === 'monthly' || periodMode === 'yearly') && (
+                  <button
+                    type="button"
+                    aria-label={`Next ${periodMode} period`}
+                    onClick={() => {
+                      const next = shiftPayrollPeriodAnchor({
+                        mode: periodMode,
+                        anchorDate,
+                        yearMonth: periodMonth,
+                        year: periodYear,
+                        delta: 1,
+                      });
+                      setAnchorDate(next.anchorDate);
+                      setPeriodMonth(next.yearMonth);
+                      setPeriodYear(next.year);
+                    }}
+                    className="p-1.5 text-slate-700 bg-white border border-slate-300 rounded hover:bg-slate-100"
+                  >
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                )}
+
+                {periodMode === 'custom' && (
+                  <>
+                    <div>
+                      <label htmlFor="ind-start" className="block text-[11px] font-medium text-slate-600 mb-0.5">
+                        From Date
+                      </label>
+                      <input
+                        id="ind-start"
+                        type="date"
+                        value={customStart}
+                        onChange={(e) => setCustomStart(e.target.value)}
+                        className="px-2.5 py-1 text-xs font-mono bg-white border border-slate-300 rounded"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="ind-end" className="block text-[11px] font-medium text-slate-600 mb-0.5">
+                        To Date
+                      </label>
+                      <input
+                        id="ind-end"
+                        type="date"
+                        value={customEnd}
+                        onChange={(e) => setCustomEnd(e.target.value)}
+                        className="px-2.5 py-1 text-xs font-mono bg-white border border-slate-300 rounded"
+                      />
+                    </div>
+                  </>
+                )}
+
                 <button
                   type="button"
                   onClick={() => {
-                    setPeriodStart('');
-                    setPeriodEnd('');
+                    setPeriodMode('all');
+                    setCustomStart('');
+                    setCustomEnd('');
                   }}
                   className="px-2 py-1 text-xs text-slate-600 hover:text-slate-900 underline"
                 >
                   Show All Days
                 </button>
-              )}
-            </div>
-            <div className="text-xs font-mono text-slate-600">
-              Showing: <strong className="text-slate-900">{periodLabel}</strong>
-            </div>
+              </div>
+            )}
           </div>
 
           {/* Summary Cards */}
@@ -392,7 +627,7 @@ export function IndividualPaymentDetailsModal({
             })}
           </div>
 
-          {/* Tab 1: Advances Ledger with Txn ID, UPI ID & Stored Proof */}
+          {/* Tab 1: Advances Ledger with Txn ID, UPI ID, Proof & Admin Delete */}
           {activeTab === 'advances' && (
             <div className="border border-slate-200 rounded-lg overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
@@ -403,7 +638,9 @@ export function IndividualPaymentDetailsModal({
                     <th className="py-2.5 px-3">Mode / App / Txn ID &amp; UPI</th>
                     <th className="py-2.5 px-3">Notes</th>
                     <th className="py-2.5 px-3 text-right">Amount</th>
-                    <th className="py-2.5 px-3 text-right">Screenshot</th>
+                    <th className="py-2.5 px-3 text-right">
+                      {canAdminDelete ? 'Proof & Delete' : 'Screenshot'}
+                    </th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -440,30 +677,52 @@ export function IndividualPaymentDetailsModal({
                           {formatINR(adv.amount)}
                         </td>
                         <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                          {adv.proofImageDataUrl ? (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setProofLightbox({
-                                  title: `${employee.fullName} — ${adv.categoryLabel}`,
-                                  subtitle: `${adv.date} · ${employee.empCode}`,
-                                  imageDataUrl: adv.proofImageDataUrl!,
-                                  paymentMode: adv.paymentMode,
-                                  paymentApp: adv.paymentApp,
-                                  transactionId: adv.transactionId,
-                                  upiId: adv.upiId,
-                                  amount: adv.amount,
-                                  date: adv.date,
-                                })
-                              }
-                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-800 bg-slate-100 border border-slate-300 rounded hover:bg-slate-200"
-                            >
-                              <Eye className="w-3 h-3" aria-hidden="true" />
-                              <span>Proof</span>
-                            </button>
-                          ) : (
-                            <span className="text-slate-400">—</span>
-                          )}
+                          <div className="inline-flex items-center gap-1.5">
+                            {adv.proofImageDataUrl && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setProofLightbox({
+                                    title: `${employee.fullName} — ${adv.categoryLabel}`,
+                                    subtitle: `${adv.date} · ${employee.empCode}`,
+                                    imageDataUrl: adv.proofImageDataUrl!,
+                                    paymentMode: adv.paymentMode,
+                                    paymentApp: adv.paymentApp,
+                                    transactionId: adv.transactionId,
+                                    upiId: adv.upiId,
+                                    amount: adv.amount,
+                                    date: adv.date,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-800 bg-slate-100 border border-slate-300 rounded hover:bg-slate-200"
+                              >
+                                <Eye className="w-3 h-3" aria-hidden="true" />
+                                <span>Proof</span>
+                              </button>
+                            )}
+                            {canAdminDelete && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPendingDelete({
+                                    kind: 'advance',
+                                    id: adv.id,
+                                    title: 'Delete Wrong Advance Entry',
+                                    summary: `${employee.fullName} (${employee.empCode}) · ${adv.categoryLabel} on ${adv.date}`,
+                                    amountText: `-${formatINR(adv.amount)} (${adv.paymentMode.toUpperCase()})`,
+                                  })
+                                }
+                                aria-label={`Delete advance ${adv.categoryLabel} on ${adv.date}`}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-red-700 bg-red-50 border border-red-200 rounded hover:bg-red-100"
+                              >
+                                <Trash2 className="w-3 h-3" aria-hidden="true" />
+                                <span>Delete</span>
+                              </button>
+                            )}
+                            {!adv.proofImageDataUrl && !canAdminDelete && (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     ))
@@ -489,12 +748,16 @@ export function IndividualPaymentDetailsModal({
                         <th className="py-2.5 px-3 text-right">Total Earned</th>
                       </>
                     )}
+                    {canAdminDelete && <th className="py-2.5 px-3 text-right">Admin</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {attendanceEntries.length === 0 ? (
                     <tr>
-                      <td colSpan={hideSalary ? 3 : 6} className="py-8 text-center text-slate-500">
+                      <td
+                        colSpan={(hideSalary ? 3 : 6) + (canAdminDelete ? 1 : 0)}
+                        className="py-8 text-center text-slate-500"
+                      >
                         No attendance logs in this period.
                       </td>
                     </tr>
@@ -527,6 +790,33 @@ export function IndividualPaymentDetailsModal({
                             </td>
                           </>
                         )}
+                        {canAdminDelete && (
+                          <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPendingDelete({
+                                  kind: 'attendance',
+                                  id: rec.id,
+                                  date: rec.date,
+                                  employeeId: rec.employeeId,
+                                  title: 'Delete Wrong Attendance Entry',
+                                  summary: `${employee.fullName} (${employee.empCode}) · ${
+                                    ATTENDANCE_STATUS_LABELS[rec.status]
+                                  } on ${rec.date}`,
+                                  amountText: formatINR(
+                                    rec.dailyWageEarned + rec.overtimePayEarned
+                                  ),
+                                })
+                              }
+                              aria-label={`Delete attendance entry on ${rec.date}`}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-red-700 bg-red-50 border border-red-200 rounded hover:bg-red-100"
+                            >
+                              <Trash2 className="w-3 h-3" aria-hidden="true" />
+                              <span>Delete</span>
+                            </button>
+                          </td>
+                        )}
                       </tr>
                     ))
                   )}
@@ -545,14 +835,16 @@ export function IndividualPaymentDetailsModal({
                     <th className="py-2.5 px-3">Period</th>
                     <th className="py-2.5 px-3">Mode / App / Txn ID &amp; UPI</th>
                     <th className="py-2.5 px-3 text-right">Net Paid</th>
-                    <th className="py-2.5 px-3 text-right">Screenshot</th>
+                    <th className="py-2.5 px-3 text-right">
+                      {canAdminDelete ? 'Proof & Delete' : 'Screenshot'}
+                    </th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {settlementEntries.length === 0 ? (
                     <tr>
                       <td colSpan={5} className="py-8 text-center text-slate-500">
-                        No salary settlements recorded yet.
+                        No salary settlements recorded in this period.
                       </td>
                     </tr>
                   ) : (
@@ -582,30 +874,52 @@ export function IndividualPaymentDetailsModal({
                           {formatINR(stl.netPaid)}
                         </td>
                         <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                          {stl.proofImageDataUrl ? (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setProofLightbox({
-                                  title: `${employee.fullName} — Salary Settlement Proof`,
-                                  subtitle: `${stl.settledDate} · ${employee.empCode}`,
-                                  imageDataUrl: stl.proofImageDataUrl!,
-                                  paymentMode: stl.paymentMode,
-                                  paymentApp: stl.paymentApp,
-                                  transactionId: stl.transactionId,
-                                  upiId: stl.upiId,
-                                  amount: stl.netPaid,
-                                  date: stl.settledDate,
-                                })
-                              }
-                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-800 bg-slate-100 border border-slate-300 rounded hover:bg-slate-200"
-                            >
-                              <Eye className="w-3 h-3" aria-hidden="true" />
-                              <span>Proof</span>
-                            </button>
-                          ) : (
-                            <span className="text-slate-400">—</span>
-                          )}
+                          <div className="inline-flex items-center gap-1.5">
+                            {stl.proofImageDataUrl && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setProofLightbox({
+                                    title: `${employee.fullName} — Salary Settlement Proof`,
+                                    subtitle: `${stl.settledDate} · ${employee.empCode}`,
+                                    imageDataUrl: stl.proofImageDataUrl!,
+                                    paymentMode: stl.paymentMode,
+                                    paymentApp: stl.paymentApp,
+                                    transactionId: stl.transactionId,
+                                    upiId: stl.upiId,
+                                    amount: stl.netPaid,
+                                    date: stl.settledDate,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-800 bg-slate-100 border border-slate-300 rounded hover:bg-slate-200"
+                              >
+                                <Eye className="w-3 h-3" aria-hidden="true" />
+                                <span>Proof</span>
+                              </button>
+                            )}
+                            {canAdminDelete && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPendingDelete({
+                                    kind: 'settlement',
+                                    id: stl.id,
+                                    title: 'Delete Wrong Salary Settlement',
+                                    summary: `${employee.fullName} (${employee.empCode}) · Settled ${stl.settledDate} (${stl.periodStart} → ${stl.periodEnd})`,
+                                    amountText: `${formatINR(stl.netPaid)} (${stl.paymentMode.toUpperCase()})`,
+                                  })
+                                }
+                                aria-label={`Delete salary settlement on ${stl.settledDate}`}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-red-700 bg-red-50 border border-red-200 rounded hover:bg-red-100"
+                              >
+                                <Trash2 className="w-3 h-3" aria-hidden="true" />
+                                <span>Delete</span>
+                              </button>
+                            )}
+                            {!stl.proofImageDataUrl && !canAdminDelete && (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     ))
@@ -623,6 +937,13 @@ export function IndividualPaymentDetailsModal({
           onClose={() => setProofLightbox(null)}
         />
       )}
+
+      <PayrollEntryDeleteConfirmModal
+        target={pendingDelete}
+        onCancel={() => setPendingDelete(null)}
+        onConfirm={handleConfirmDelete}
+      />
     </div>
   );
 }
+

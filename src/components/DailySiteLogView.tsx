@@ -37,9 +37,13 @@ import {
 
 interface DailySiteLogViewProps {
   onOpenProjectLogsReport?: (projectId?: string) => void;
+  onOpenPhotoReports?: () => void;
 }
 
-export function DailySiteLogView({ onOpenProjectLogsReport }: DailySiteLogViewProps) {
+export function DailySiteLogView({
+  onOpenProjectLogsReport,
+  onOpenPhotoReports,
+}: DailySiteLogViewProps) {
   const {
     session,
     projects: allProjects,
@@ -277,6 +281,17 @@ export function DailySiteLogView({ onOpenProjectLogsReport }: DailySiteLogViewPr
           <div className="text-xs font-mono text-slate-600 bg-slate-50 border border-slate-200 px-3 py-1.5 rounded-md">
             {scopedLogs.length} {scopedLogs.length === 1 ? 'Entry' : 'Entries'} Visible
           </div>
+          {onOpenPhotoReports && (
+            <button
+              type="button"
+              data-testid="sitelogs-open-photo-reports-btn"
+              onClick={onOpenPhotoReports}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-900 bg-orange-50 border border-orange-300 rounded-md hover:bg-orange-100 whitespace-nowrap"
+            >
+              <Camera className="w-3.5 h-3.5 text-orange-700" aria-hidden="true" />
+              <span>Photo Marking &amp; Curing Reports</span>
+            </button>
+          )}
           {onOpenProjectLogsReport && (
             <button
               type="button"

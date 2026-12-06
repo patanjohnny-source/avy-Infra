@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import QRCode from 'qrcode';
 import {
@@ -114,21 +115,52 @@ const RUNTIME_BACKUP_SECRET = crypto.randomBytes(32).toString('hex');
 
 export class DevSecStore {
   private readonly rootDir: string;
-  private readonly vaultDir: string;
-  private readonly vaultFile: string;
-  private readonly backupDir: string;
+  private vaultDir: string;
+  private vaultFile: string;
+  private backupDir: string;
+  private persistenceEnabled = true;
+  private persistenceWarned = false;
   private data: DevSecVaultData;
 
   constructor(rootDir: string) {
     this.rootDir = path.resolve(rootDir);
-    this.vaultDir = path.join(this.rootDir, '.devsec-vault');
+    const preferredVaultDir = (process.env.DEVSEC_VAULT_DIR || '').trim()
+      ? path.resolve((process.env.DEVSEC_VAULT_DIR || '').trim())
+      : path.join(this.rootDir, '.devsec-vault');
+    const fallbackVaultDir = path.join(os.tmpdir(), 'avy-devsec-vault');
+
+    this.vaultDir = preferredVaultDir;
     this.vaultFile = path.join(this.vaultDir, 'vault.json');
     this.backupDir = path.join(this.vaultDir, 'backups');
-    this.ensureDirs();
+
+    if (!this.tryPrepareDirs(preferredVaultDir)) {
+      if (preferredVaultDir !== fallbackVaultDir && this.tryPrepareDirs(fallbackVaultDir)) {
+        this.vaultDir = fallbackVaultDir;
+        this.vaultFile = path.join(this.vaultDir, 'vault.json');
+        this.backupDir = path.join(this.vaultDir, 'backups');
+      } else {
+        this.persistenceEnabled = false;
+      }
+    }
+
     this.data = this.loadVault();
   }
 
+  private tryPrepareDirs(dir: string): boolean {
+    try {
+      const backups = path.join(dir, 'backups');
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      fs.mkdirSync(backups, { recursive: true, mode: 0o700 });
+      fs.accessSync(dir, fs.constants.R_OK | fs.constants.W_OK);
+      fs.accessSync(backups, fs.constants.R_OK | fs.constants.W_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private ensureDirs(): void {
+    if (!this.persistenceEnabled) return;
     fs.mkdirSync(this.vaultDir, { recursive: true, mode: 0o700 });
     fs.mkdirSync(this.backupDir, { recursive: true, mode: 0o700 });
   }
@@ -276,10 +308,19 @@ export class DevSecStore {
   }
 
   private saveVault(targetData: DevSecVaultData = this.data): void {
-    this.ensureDirs();
-    const tmpFile = `${this.vaultFile}.tmp`;
-    fs.writeFileSync(tmpFile, JSON.stringify(targetData, null, 2), { encoding: 'utf8', mode: 0o600 });
-    fs.renameSync(tmpFile, this.vaultFile);
+    if (!this.persistenceEnabled) return;
+    try {
+      this.ensureDirs();
+      const tmpFile = `${this.vaultFile}.tmp`;
+      fs.writeFileSync(tmpFile, JSON.stringify(targetData, null, 2), { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmpFile, this.vaultFile);
+    } catch (err) {
+      if (!this.persistenceWarned) {
+        this.persistenceWarned = true;
+        console.warn('DevSecStore falling back to in-memory vault (disk write unavailable):', err);
+      }
+      this.persistenceEnabled = false;
+    }
   }
 
   private pruneExpiredSessions(): void {

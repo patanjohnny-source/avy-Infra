@@ -116,6 +116,9 @@ export function QrScannedProfileView({
       companyDocuments: [],
       teamMessages: [],
       removedEmployees: [],
+      paymentDeletionLogs: [],
+      photoReports: [],
+      photoReportItems: [],
     }),
     [companyProfile, projects, towers, flats, employees, deployments, assignments, attendance]
   );

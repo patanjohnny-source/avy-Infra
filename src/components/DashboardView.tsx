@@ -85,6 +85,7 @@ export type AppSection =
   | 'payroll'
   | 'expenses'
   | 'sitelogs'
+  | 'photo_reports'
   | 'messenger'
   | 'billing'
   | 'documents';

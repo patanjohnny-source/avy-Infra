@@ -452,4 +452,23 @@ test('createDevSecRouter maps logical 403 errors to HTTP 422 with JSON status 40
   }
 });
 
+test('DevSecStore falls back gracefully when rootDir/.devsec-vault cannot be written', () => {
+  const tmpDir = makeTempProject();
+  try {
+    // Place a regular file at rootDir/.devsec-vault to force mkdirSync failure on preferredVaultDir
+    fs.writeFileSync(path.join(tmpDir, '.devsec-vault'), 'readonly-blocker', 'utf8');
+    const prevVaultEnv = process.env.DEVSEC_VAULT_DIR;
+    delete process.env.DEVSEC_VAULT_DIR;
+    try {
+      const store = new DevSecStore(tmpDir);
+      assert.equal(typeof store.getStatus().ownerClaimed, 'boolean');
+    } finally {
+      if (prevVaultEnv !== undefined) process.env.DEVSEC_VAULT_DIR = prevVaultEnv;
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
 

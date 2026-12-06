@@ -712,3 +712,70 @@ export interface TeamMessage {
   createdAt: string;
   updatedAt: string;
 }
+
+export type PaymentDeletionRecordType = 'advance' | 'settlement' | 'attendance_wage';
+
+export interface PaymentDeletionAuditLog {
+  id: string;
+  ownerId: string;
+  recordType: PaymentDeletionRecordType;
+  recordId: string;
+  employeeId: string;
+  empCode: string;
+  employeeName: string;
+  entryDate: string;
+  amount: number;
+  paymentMode?: string;
+  categoryLabel: string;
+  entrySummary: string;
+  deletedAt: string;
+  deletedDate: string;
+  deletedByName: string;
+  deletedByRole: 'admin' | 'supervisor';
+  deletedByEmail?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type PhotoReportType = 'curing' | 'issue';
+export type PhotoReportStatus = 'open' | 'curing_in_progress' | 'completed' | 'rectified';
+export type PhotoReportPriority = 'low' | 'medium' | 'high';
+
+export interface PhotoInspectionReport {
+  id: string;
+  ownerId: string;
+  reportType: PhotoReportType;
+  projectId: string;
+  projectName: string;
+  towerId: string;
+  towerName: string;
+  floorLabel: string;
+  flatNumber: string;
+  areaName: string;
+  activityName: string;
+  reportDate: string;
+  reportedAt: string;
+  reportedByName: string;
+  reportedByRole: 'admin' | 'supervisor';
+  summaryNotes: string;
+  status: PhotoReportStatus;
+  priority: PhotoReportPriority;
+  photoCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PhotoReportItem {
+  id: string;
+  ownerId: string;
+  reportId: string;
+  sortOrder: number;
+  caption: string;
+  originalPhotoDataUrl: string;
+  annotatedPhotoDataUrl: string;
+  annotationsJson: string;
+  markerCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+

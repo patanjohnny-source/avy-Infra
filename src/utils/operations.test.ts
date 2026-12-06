@@ -417,6 +417,38 @@ test('computeSingleEmployeeAttendanceCard and getTowerDeploymentCounts compute c
       createdAt: '',
       updatedAt: '',
     },
+    {
+      id: 'adv2',
+      ownerId: 'u1',
+      date: '2026-11-01',
+      employeeId: 'e1',
+      empCode: 'AVY-MSN-001',
+      employeeName: 'Raju',
+      employeePhone: '9848011223',
+      advanceType: 'daily_food',
+      amount: 150,
+      paymentMode: 'cash',
+      notes: 'Lunch',
+      whatsappShared: false,
+      createdAt: '',
+      updatedAt: '',
+    },
+    {
+      id: 'adv3',
+      ownerId: 'u1',
+      date: '2026-11-01',
+      employeeId: 'e1',
+      empCode: 'AVY-MSN-001',
+      employeeName: 'Raju',
+      employeePhone: '9848011223',
+      advanceType: 'cash_advance',
+      amount: 500,
+      paymentMode: 'upi',
+      notes: 'Home transfer',
+      whatsappShared: false,
+      createdAt: '',
+      updatedAt: '',
+    },
   ];
 
   const card = computeSingleEmployeeAttendanceCard({
@@ -436,11 +468,20 @@ test('computeSingleEmployeeAttendanceCard and getTowerDeploymentCounts compute c
   assert.equal(card.effectiveDays, 1.5);
   assert.equal(card.overtimeHours, 2);
   assert.equal(card.totalWagesEarned, 1800);
-  assert.equal(card.monthAdvancesTotal, 900);
+  assert.equal(card.monthAdvancesTotal, 1550);
+  assert.equal(card.monthDailyFoodTotal, 150);
+  assert.equal(card.monthWeeklyFoodTotal, 900);
+  assert.equal(card.monthCashAdvanceTotal, 500);
+  assert.equal(card.monthCustomAdvanceTotal, 0);
+  assert.equal(card.monthAdvances.length, 3);
   assert.equal(card.days[0].status, 'present');
   assert.equal(card.days[0].earned, 1300);
+  assert.equal(card.days[0].advancesTakenTotal, 650);
+  assert.equal(card.days[0].advanceEntries.length, 2);
   assert.equal(card.days[1].status, 'half_day');
+  assert.equal(card.days[1].advancesTakenTotal, 0);
   assert.equal(card.days[2].status, 'absent');
+  assert.equal(card.days[2].advancesTakenTotal, 900);
 
   const projects: Project[] = [
     {

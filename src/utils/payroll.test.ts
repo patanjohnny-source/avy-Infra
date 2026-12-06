@@ -4,6 +4,8 @@ import {
   buildEmployeePayrollExpenseCsv,
   buildMailtoUrl,
   buildMonthlyAttendanceAndPayrollCsv,
+  buildPaymentDeletionAuditCsv,
+  buildPaymentDeletionAuditLog,
   buildWhatsappUrl,
   computeDailyWage,
   computeDefaultHourlyOtRate,
@@ -11,12 +13,18 @@ import {
   computeIndividualEmployeePaymentDetails,
   computeMonthlyAttendanceMatrix,
   computePayrollLedgerOverview,
+  computePayrollPeriodBreakdown,
+  computePayrollPeriodRange,
   formatAdvanceWhatsappMessage,
   formatMonthlyAttendanceWhatsappMessage,
   formatPaymentSummaryWhatsappMessage,
   generateEmployeeCode,
   getAdvanceCategoryLabel,
+  getCalendarWeekRange,
+  listAvailablePayrollYears,
+  partitionEmployeeAdvancesByCadence,
   sanitizeWhatsappPhone,
+  shiftPayrollPeriodAnchor,
 } from './payroll';
 import type { AdvanceEntry, AttendanceRecord, Employee, SettlementEntry } from '../types/avy';
 
@@ -588,6 +596,332 @@ test('buildMonthlyAttendanceAndPayrollCsv exports current month day statuses, pa
   assert.equal(supervisorExport.csv.includes('Daily Rate (INR)'), false);
   assert.equal(supervisorExport.csv.includes('Net Payable (INR)'), false);
   assert.ok(supervisorExport.csv.includes('Effective Days Worked'));
+});
+
+test('partitionEmployeeAdvancesByCadence separates daily, weekly, and cash/custom advances with accurate totals', () => {
+  const entries: AdvanceEntry[] = [
+    {
+      id: 'a-d1',
+      ownerId: 'owner-1',
+      date: '2026-11-30',
+      employeeId: 'emp-1',
+      empCode: 'AVY-MSN-001',
+      employeeName: 'Raju Mistri',
+      employeePhone: '9876543210',
+      advanceType: 'daily_food',
+      amount: 150,
+      paymentMode: 'cash',
+      notes: 'Daily lunch',
+      whatsappShared: false,
+      createdAt: '2026-11-30T10:00:00Z',
+      updatedAt: '',
+    },
+    {
+      id: 'a-w1',
+      ownerId: 'owner-1',
+      date: '2026-11-29',
+      employeeId: 'emp-1',
+      empCode: 'AVY-MSN-001',
+      employeeName: 'Raju Mistri',
+      employeePhone: '9876543210',
+      advanceType: 'weekly_food',
+      amount: 900,
+      paymentMode: 'upi',
+      notes: 'Sunday weekly ration',
+      whatsappShared: true,
+      createdAt: '2026-11-29T10:00:00Z',
+      updatedAt: '',
+    },
+    {
+      id: 'a-c1',
+      ownerId: 'owner-1',
+      date: '2026-11-28',
+      employeeId: 'emp-1',
+      empCode: 'AVY-MSN-001',
+      employeeName: 'Raju Mistri',
+      employeePhone: '9876543210',
+      advanceType: 'cash_advance',
+      amount: 500,
+      paymentMode: 'cash',
+      notes: 'Site travel',
+      whatsappShared: false,
+      createdAt: '2026-11-28T10:00:00Z',
+      updatedAt: '',
+    },
+  ];
+
+  const grouped = partitionEmployeeAdvancesByCadence(entries);
+  assert.equal(grouped.dailyAdvances.length, 1);
+  assert.equal(grouped.dailyTotal, 150);
+  assert.equal(grouped.weeklyAdvances.length, 1);
+  assert.equal(grouped.weeklyTotal, 900);
+  assert.equal(grouped.otherAdvances.length, 1);
+  assert.equal(grouped.otherTotal, 500);
+});
+
+test('getCalendarWeekRange, computePayrollPeriodRange, and shiftPayrollPeriodAnchor handle weekly, monthly, yearly, and custom windows', () => {
+  assert.deepEqual(getCalendarWeekRange('2026-12-01'), {
+    start: '2026-11-30',
+    end: '2026-12-06',
+  });
+  assert.deepEqual(getCalendarWeekRange('2026-12-06'), {
+    start: '2026-11-30',
+    end: '2026-12-06',
+  });
+
+  const weekly = computePayrollPeriodRange({
+    mode: 'weekly',
+    anchorDate: '2026-12-01',
+    yearMonth: '2026-12',
+    year: '2026',
+  });
+  assert.equal(weekly.start, '2026-11-30');
+  assert.equal(weekly.end, '2026-12-06');
+
+  const monthlyFeb = computePayrollPeriodRange({
+    mode: 'monthly',
+    anchorDate: '2024-02-10',
+    yearMonth: '2024-02',
+    year: '2024',
+  });
+  assert.equal(monthlyFeb.start, '2024-02-01');
+  assert.equal(monthlyFeb.end, '2024-02-29');
+
+  const yearly = computePayrollPeriodRange({
+    mode: 'yearly',
+    anchorDate: '2026-12-01',
+    yearMonth: '2026-12',
+    year: '2026',
+  });
+  assert.equal(yearly.start, '2026-01-01');
+  assert.equal(yearly.end, '2026-12-31');
+  assert.equal(yearly.label, 'Year 2026');
+
+  const prevMonth = shiftPayrollPeriodAnchor({
+    mode: 'monthly',
+    anchorDate: '2026-01-15',
+    yearMonth: '2026-01',
+    year: '2026',
+    delta: -1,
+  });
+  assert.equal(prevMonth.yearMonth, '2025-12');
+  assert.equal(prevMonth.year, '2025');
+
+  const nextWeek = shiftPayrollPeriodAnchor({
+    mode: 'weekly',
+    anchorDate: '2026-11-30',
+    yearMonth: '2026-11',
+    year: '2026',
+    delta: 1,
+  });
+  assert.equal(nextWeek.anchorDate, '2026-12-07');
+  assert.equal(nextWeek.yearMonth, '2026-12');
+
+  const prevYear = shiftPayrollPeriodAnchor({
+    mode: 'yearly',
+    anchorDate: '2026-06-01',
+    yearMonth: '2026-06',
+    year: '2026',
+    delta: -1,
+  });
+  assert.equal(prevYear.year, '2025');
+});
+
+test('computePayrollPeriodBreakdown groups employee payments across weekly, monthly, and yearly buckets', () => {
+  const attendance: AttendanceRecord[] = [
+    {
+      id: 'att-y1',
+      ownerId: 'owner-1',
+      date: '2025-12-20',
+      employeeId: 'emp-1',
+      empCode: 'AVY-MSN-001',
+      employeeName: 'Raju Mistri',
+      employeeRole: 'Mason',
+      projectId: 'p1',
+      projectName: 'Skyline',
+      status: 'present',
+      overtimeHours: 0,
+      dailyWageEarned: 1000,
+      overtimePayEarned: 0,
+      notes: '',
+      createdAt: '',
+      updatedAt: '',
+    },
+    {
+      id: 'att-m1',
+      ownerId: 'owner-1',
+      date: '2026-11-16',
+      employeeId: 'emp-1',
+      empCode: 'AVY-MSN-001',
+      employeeName: 'Raju Mistri',
+      employeeRole: 'Mason',
+      projectId: 'p1',
+      projectName: 'Skyline',
+      status: 'present',
+      overtimeHours: 2,
+      dailyWageEarned: 1000,
+      overtimePayEarned: 300,
+      notes: '',
+      createdAt: '',
+      updatedAt: '',
+    },
+    {
+      id: 'att-m2',
+      ownerId: 'owner-1',
+      date: '2026-12-01',
+      employeeId: 'emp-2',
+      empCode: 'AVY-HLP-002',
+      employeeName: 'Suresh Kumar',
+      employeeRole: 'Helper',
+      projectId: 'p2',
+      projectName: 'Emerald Heights',
+      status: 'present',
+      overtimeHours: 0,
+      dailyWageEarned: 650,
+      overtimePayEarned: 0,
+      notes: '',
+      createdAt: '',
+      updatedAt: '',
+    },
+  ];
+  const advances: AdvanceEntry[] = [
+    {
+      id: 'adv-w1',
+      ownerId: 'owner-1',
+      date: '2026-11-18',
+      employeeId: 'emp-1',
+      empCode: 'AVY-MSN-001',
+      employeeName: 'Raju Mistri',
+      employeePhone: '9876543210',
+      advanceType: 'weekly_food',
+      amount: 400,
+      paymentMode: 'cash',
+      notes: 'Weekly food',
+      whatsappShared: false,
+      createdAt: '',
+      updatedAt: '',
+    },
+  ];
+  const settlements: SettlementEntry[] = [
+    {
+      id: 'stl-m2',
+      ownerId: 'owner-1',
+      employeeId: 'emp-2',
+      empCode: 'AVY-HLP-002',
+      employeeName: 'Suresh Kumar',
+      periodStart: '2026-12-01',
+      periodEnd: '2026-12-01',
+      daysWorked: 1,
+      grossWages: 650,
+      overtimePay: 0,
+      totalAdvances: 0,
+      netPaid: 650,
+      paymentMode: 'upi',
+      settledDate: '2026-12-01',
+      notes: '',
+      createdAt: '',
+      updatedAt: '',
+    },
+  ];
+
+  const years = listAvailablePayrollYears({ attendance, advances, settlements, anchorYear: '2026' });
+  assert.deepEqual(years, ['2026', '2025']);
+
+  const yearly = computePayrollPeriodBreakdown({
+    employees: [sampleEmployee, secondEmployee],
+    attendance,
+    advances,
+    settlements,
+    granularity: 'yearly',
+  });
+  assert.equal(yearly.buckets.length, 2);
+  assert.equal(yearly.buckets[0].periodKey, '2026');
+  assert.equal(yearly.buckets[0].wagesEarned, 1950);
+  assert.equal(yearly.buckets[0].totalAdvances, 400);
+  assert.equal(yearly.buckets[0].totalSettled, 650);
+  assert.equal(yearly.buckets[0].netPayable, 900);
+  assert.equal(yearly.buckets[1].periodKey, '2025');
+  assert.equal(yearly.buckets[1].wagesEarned, 1000);
+
+  const monthly = computePayrollPeriodBreakdown({
+    employees: [sampleEmployee, secondEmployee],
+    attendance,
+    advances,
+    settlements,
+    granularity: 'monthly',
+  });
+  assert.equal(monthly.buckets.length, 3);
+  assert.equal(monthly.buckets[0].periodKey, '2026-12');
+  assert.equal(monthly.buckets[0].netPayable, 0);
+  assert.equal(monthly.buckets[1].periodKey, '2026-11');
+  assert.equal(monthly.buckets[1].workerPayments[0].employee.id, 'emp-1');
+
+  const weekly = computePayrollPeriodBreakdown({
+    employees: [sampleEmployee, secondEmployee],
+    attendance,
+    advances,
+    settlements,
+    granularity: 'weekly',
+    projectId: 'p1',
+  });
+  assert.equal(weekly.buckets.length, 2);
+  assert.equal(weekly.buckets[0].periodKey, '2026-11-16');
+  assert.equal(weekly.buckets[0].totalAdvances, 400);
+});
+
+test('buildPaymentDeletionAuditLog captures deletion timestamp, admin identity, and builds clean CSV export', () => {
+  const advLog = buildPaymentDeletionAuditLog({
+    id: 'pdel_1',
+    ownerId: 'owner-1',
+    recordType: 'advance',
+    recordId: 'adv-99',
+    employeeId: 'emp-1',
+    empCode: 'AVY-MSN-001',
+    employeeName: 'Raju Mistri',
+    entryDate: '2026-12-01',
+    amount: 500,
+    paymentMode: 'upi',
+    categoryLabel: 'Cash Advance',
+    entrySummary: 'Wrong duplicate UPI entry',
+    deletedByName: 'AVY INFRA Admin',
+    deletedByRole: 'admin',
+    deletedByEmail: 'admin@avyinfra.com',
+    nowIso: '2026-12-01T09:15:30.000Z',
+  });
+
+  assert.equal(advLog.deletedDate, '2026-12-01');
+  assert.equal(advLog.deletedAt, '2026-12-01T09:15:30.000Z');
+  assert.equal(advLog.deletedByName, 'AVY INFRA Admin');
+  assert.equal(advLog.deletedByRole, 'admin');
+  assert.equal(advLog.deletedByEmail, 'admin@avyinfra.com');
+  assert.equal(advLog.recordType, 'advance');
+  assert.equal(advLog.amount, 500);
+
+  const stlLog = buildPaymentDeletionAuditLog({
+    id: 'pdel_2',
+    ownerId: 'owner-1',
+    recordType: 'settlement',
+    recordId: 'stl-12',
+    employeeId: 'emp-2',
+    empCode: 'AVY-HLP-002',
+    employeeName: 'Suresh Kumar',
+    entryDate: '2026-11-30',
+    amount: 3200,
+    paymentMode: 'bank_transfer',
+    categoryLabel: 'Payroll Settlement',
+    entrySummary: 'Period 2026-11-01 to 2026-11-30, re-issuing with updated OT',
+    deletedByName: 'Authorized Signatory',
+    deletedByRole: 'admin',
+    deletedByEmail: 'director@avyinfra.com',
+    nowIso: '2026-12-01T10:00:00.000Z',
+  });
+
+  const csv = buildPaymentDeletionAuditCsv([advLog, stlLog]);
+  const lines = csv.split('\r\n');
+  assert.equal(lines.length, 3);
+  assert.ok(lines[0].includes('Deletion Date,Deletion Timestamp,Deleted By,Role,Admin Email'));
+  assert.ok(lines[1].includes('2026-12-01,2026-12-01T09:15:30.000Z,AVY INFRA Admin,ADMIN,admin@avyinfra.com,advance,AVY-MSN-001'));
+  assert.ok(lines[2].includes('"Period 2026-11-01 to 2026-11-30, re-issuing with updated OT"'));
 });
 
 

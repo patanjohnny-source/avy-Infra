@@ -5,6 +5,8 @@ import type {
   AttendanceStatus,
   Employee,
   EmployeeRole,
+  PaymentDeletionAuditLog,
+  PaymentDeletionRecordType,
   SettlementEntry,
 } from '../types/avy';
 
@@ -1018,3 +1020,605 @@ export function formatMonthlyAttendanceWhatsappMessage(
   lines.push(`— Sent via ${companyName} HR & Site Accounts`);
   return lines.join('\n');
 }
+
+export interface PartitionedEmployeeAdvances<T extends AdvanceEntry = AdvanceEntry> {
+  dailyAdvances: T[];
+  dailyTotal: number;
+  weeklyAdvances: T[];
+  weeklyTotal: number;
+  otherAdvances: T[];
+  otherTotal: number;
+}
+
+export function partitionEmployeeAdvancesByCadence<T extends AdvanceEntry>(
+  entries: T[]
+): PartitionedEmployeeAdvances<T> {
+  const dailyAdvances: T[] = [];
+  const weeklyAdvances: T[] = [];
+  const otherAdvances: T[] = [];
+  let dailyTotal = 0;
+  let weeklyTotal = 0;
+  let otherTotal = 0;
+
+  for (const adv of entries) {
+    if (adv.advanceType === 'daily_food') {
+      dailyAdvances.push(adv);
+      dailyTotal += adv.amount;
+    } else if (adv.advanceType === 'weekly_food') {
+      weeklyAdvances.push(adv);
+      weeklyTotal += adv.amount;
+    } else {
+      otherAdvances.push(adv);
+      otherTotal += adv.amount;
+    }
+  }
+
+  return {
+    dailyAdvances,
+    dailyTotal,
+    weeklyAdvances,
+    weeklyTotal,
+    otherAdvances,
+    otherTotal,
+  };
+}
+
+export type PayrollPeriodMode = 'all' | 'weekly' | 'monthly' | 'yearly' | 'custom';
+export type PayrollPeriodGranularity = 'weekly' | 'monthly' | 'yearly';
+
+export interface PayrollPeriodRangeResult {
+  mode: PayrollPeriodMode;
+  start?: string;
+  end?: string;
+  label: string;
+  shortLabel: string;
+}
+
+function parseIsoYmdParts(dateStr: string): { y: number; m: number; d: number } | null {
+  if (!dateStr || !/^\d{4}-\d{2}-\d{2}/.test(dateStr)) return null;
+  const [y, m, d] = dateStr.slice(0, 10).split('-').map(Number);
+  if (!y || m < 1 || m > 12 || d < 1 || d > 31) return null;
+  return { y, m, d };
+}
+
+function formatUtcYmd(dt: Date): string {
+  const y = dt.getUTCFullYear();
+  const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(dt.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function formatShortIsoDate(dateStr: string): string {
+  const parts = parseIsoYmdParts(dateStr);
+  if (!parts) return dateStr;
+  const dt = new Date(Date.UTC(parts.y, parts.m - 1, parts.d));
+  return dt.toLocaleDateString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
+}
+
+/**
+ * Returns Monday..Sunday calendar week bounds for any YYYY-MM-DD date string using UTC arithmetic.
+ */
+export function getCalendarWeekRange(dateStr: string): { start: string; end: string } {
+  const parts = parseIsoYmdParts(dateStr);
+  const base = parts
+    ? new Date(Date.UTC(parts.y, parts.m - 1, parts.d))
+    : new Date(Date.UTC(new Date().getFullYear(), new Date().getMonth(), new Date().getDate()));
+  const day = base.getUTCDay(); // 0=Sun, 1=Mon ... 6=Sat
+  const diffToMon = day === 0 ? -6 : 1 - day;
+  const startDt = new Date(base.getTime() + diffToMon * 86400000);
+  const endDt = new Date(startDt.getTime() + 6 * 86400000);
+  return {
+    start: formatUtcYmd(startDt),
+    end: formatUtcYmd(endDt),
+  };
+}
+
+export function computePayrollPeriodRange(params: {
+  mode: PayrollPeriodMode;
+  anchorDate: string;
+  yearMonth: string;
+  year: string;
+  customStart?: string;
+  customEnd?: string;
+}): PayrollPeriodRangeResult {
+  const { mode, anchorDate, yearMonth, year, customStart = '', customEnd = '' } = params;
+
+  if (mode === 'weekly') {
+    const { start, end } = getCalendarWeekRange(anchorDate);
+    return {
+      mode,
+      start,
+      end,
+      label: `Week: ${formatShortIsoDate(start)} – ${formatShortIsoDate(end)}`,
+      shortLabel: `${start} → ${end}`,
+    };
+  }
+
+  if (mode === 'monthly') {
+    const cleanYm = /^\d{4}-\d{2}$/.test(yearMonth)
+      ? yearMonth
+      : anchorDate.slice(0, 7);
+    const days = getDaysInYearMonth(cleanYm);
+    const start = `${cleanYm}-01`;
+    const end = `${cleanYm}-${String(days).padStart(2, '0')}`;
+    const label = formatYearMonthLabel(cleanYm);
+    return {
+      mode,
+      start,
+      end,
+      label,
+      shortLabel: label,
+    };
+  }
+
+  if (mode === 'yearly') {
+    const cleanYear = /^\d{4}$/.test(year) ? year : anchorDate.slice(0, 4);
+    return {
+      mode,
+      start: `${cleanYear}-01-01`,
+      end: `${cleanYear}-12-31`,
+      label: `Year ${cleanYear}`,
+      shortLabel: cleanYear,
+    };
+  }
+
+  if (mode === 'custom') {
+    const s = customStart.trim() || undefined;
+    const e = customEnd.trim() || undefined;
+    const label = s || e ? `${s || 'Start'} to ${e || 'Today'}` : 'All Recorded Days';
+    return {
+      mode,
+      start: s,
+      end: e,
+      label,
+      shortLabel: label,
+    };
+  }
+
+  return {
+    mode: 'all',
+    start: undefined,
+    end: undefined,
+    label: 'All Recorded Days',
+    shortLabel: 'All-Time',
+  };
+}
+
+export function shiftPayrollPeriodAnchor(params: {
+  mode: PayrollPeriodGranularity;
+  anchorDate: string;
+  yearMonth: string;
+  year: string;
+  delta: -1 | 1;
+}): { anchorDate: string; yearMonth: string; year: string } {
+  const { mode, anchorDate, yearMonth, year, delta } = params;
+
+  if (mode === 'weekly') {
+    const parts = parseIsoYmdParts(anchorDate) || { y: 2026, m: 12, d: 1 };
+    const shifted = new Date(Date.UTC(parts.y, parts.m - 1, parts.d) + delta * 7 * 86400000);
+    const nextDate = formatUtcYmd(shifted);
+    return {
+      anchorDate: nextDate,
+      yearMonth: nextDate.slice(0, 7),
+      year: nextDate.slice(0, 4),
+    };
+  }
+
+  if (mode === 'monthly') {
+    const [yStr, mStr] = (/^\d{4}-\d{2}$/.test(yearMonth) ? yearMonth : anchorDate.slice(0, 7)).split('-');
+    const y = Number(yStr) || 2026;
+    const m = Number(mStr) || 1;
+    const dt = new Date(Date.UTC(y, m - 1 + delta, 1));
+    const nextYm = `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}`;
+    return {
+      anchorDate: `${nextYm}-01`,
+      yearMonth: nextYm,
+      year: String(dt.getUTCFullYear()),
+    };
+  }
+
+  const baseYear = /^\d{4}$/.test(year) ? Number(year) : Number(anchorDate.slice(0, 4)) || 2026;
+  const nextYear = String(Math.max(2000, Math.min(2100, baseYear + delta)));
+  const monthPart = (/^\d{4}-\d{2}$/.test(yearMonth) ? yearMonth : anchorDate.slice(0, 7)).slice(5, 7) || '01';
+  return {
+    anchorDate: `${nextYear}-${monthPart}-01`,
+    yearMonth: `${nextYear}-${monthPart}`,
+    year: nextYear,
+  };
+}
+
+export function listAvailablePayrollYears(params: {
+  attendance: AttendanceRecord[];
+  advances: AdvanceEntry[];
+  settlements: SettlementEntry[];
+  anchorYear?: string;
+}): string[] {
+  const set = new Set<string>();
+  if (params.anchorYear && /^\d{4}$/.test(params.anchorYear)) {
+    set.add(params.anchorYear);
+  } else {
+    set.add(String(new Date().getFullYear()));
+  }
+  for (const a of params.attendance) {
+    if (/^\d{4}/.test(a.date)) set.add(a.date.slice(0, 4));
+  }
+  for (const adv of params.advances) {
+    if (/^\d{4}/.test(adv.date)) set.add(adv.date.slice(0, 4));
+  }
+  for (const s of params.settlements) {
+    if (/^\d{4}/.test(s.settledDate)) set.add(s.settledDate.slice(0, 4));
+  }
+  return Array.from(set).sort((a, b) => b.localeCompare(a));
+}
+
+export interface PeriodWorkerPaymentItem {
+  employee: Employee;
+  effectiveDaysWorked: number;
+  overtimeHours: number;
+  totalEarned: number;
+  totalAdvances: number;
+  totalSettled: number;
+  totalEmployeeExpenses: number;
+  netPayable: number;
+}
+
+export interface PayrollPeriodBucket {
+  periodKey: string;
+  periodLabel: string;
+  start: string;
+  end: string;
+  activeWorkerCount: number;
+  daysWorked: number;
+  overtimeHours: number;
+  wagesEarned: number;
+  dailyFoodAdvance: number;
+  weeklyFoodAdvance: number;
+  cashAndCustomAdvance: number;
+  totalAdvances: number;
+  totalSettled: number;
+  totalDisbursed: number;
+  totalEmployeeExpenses: number;
+  netPayable: number;
+  workerPayments: PeriodWorkerPaymentItem[];
+}
+
+export interface PayrollPeriodBreakdownResult {
+  granularity: PayrollPeriodGranularity;
+  buckets: PayrollPeriodBucket[];
+  totals: {
+    periodCount: number;
+    daysWorked: number;
+    overtimeHours: number;
+    wagesEarned: number;
+    totalAdvances: number;
+    totalSettled: number;
+    totalDisbursed: number;
+    totalEmployeeExpenses: number;
+    netPayable: number;
+  };
+}
+
+function getBucketMeta(
+  dateStr: string,
+  granularity: PayrollPeriodGranularity
+): { key: string; label: string; start: string; end: string } | null {
+  const parts = parseIsoYmdParts(dateStr);
+  if (!parts) return null;
+
+  if (granularity === 'weekly') {
+    const { start, end } = getCalendarWeekRange(dateStr);
+    return {
+      key: start,
+      label: `${formatShortIsoDate(start)} – ${formatShortIsoDate(end)}`,
+      start,
+      end,
+    };
+  }
+
+  if (granularity === 'monthly') {
+    const ym = dateStr.slice(0, 7);
+    const days = getDaysInYearMonth(ym);
+    return {
+      key: ym,
+      label: formatYearMonthLabel(ym),
+      start: `${ym}-01`,
+      end: `${ym}-${String(days).padStart(2, '0')}`,
+    };
+  }
+
+  const yr = dateStr.slice(0, 4);
+  return {
+    key: yr,
+    label: `Year ${yr}`,
+    start: `${yr}-01-01`,
+    end: `${yr}-12-31`,
+  };
+}
+
+export function computePayrollPeriodBreakdown(params: {
+  employees: Employee[];
+  attendance: AttendanceRecord[];
+  advances: AdvanceEntry[];
+  settlements: SettlementEntry[];
+  granularity: PayrollPeriodGranularity;
+  dateRange?: { start?: string; end?: string };
+  projectId?: string;
+  towerId?: string;
+  search?: string;
+}): PayrollPeriodBreakdownResult {
+  const {
+    employees,
+    attendance,
+    advances,
+    settlements,
+    granularity,
+    dateRange,
+    projectId = 'all',
+    towerId = 'all',
+    search = '',
+  } = params;
+
+  const q = search.trim().toLowerCase();
+  const scopedEmployees = employees.filter((emp) => {
+    if (projectId !== 'all' && emp.currentProjectId !== projectId) return false;
+    if (towerId !== 'all' && emp.currentTowerId !== towerId) return false;
+    if (q) {
+      const hay = `${emp.fullName} ${emp.empCode} ${emp.role} ${emp.currentProjectName || ''} ${
+        emp.currentTowerName || ''
+      }`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const empMap = new Map<string, Employee>(scopedEmployees.map((e) => [e.id, e]));
+  const inRange = (dateStr: string) => {
+    if (dateRange?.start && dateStr < dateRange.start) return false;
+    if (dateRange?.end && dateStr > dateRange.end) return false;
+    return true;
+  };
+
+  interface MutableBucket {
+    meta: { key: string; label: string; start: string; end: string };
+    daysWorked: number;
+    overtimeHours: number;
+    wagesEarned: number;
+    dailyFoodAdvance: number;
+    weeklyFoodAdvance: number;
+    cashAndCustomAdvance: number;
+    totalAdvances: number;
+    totalSettled: number;
+    workerMap: Map<string, PeriodWorkerPaymentItem>;
+  }
+
+  const bucketMap = new Map<string, MutableBucket>();
+  const ensureBucket = (dateStr: string): MutableBucket | null => {
+    const meta = getBucketMeta(dateStr, granularity);
+    if (!meta) return null;
+    let b = bucketMap.get(meta.key);
+    if (!b) {
+      b = {
+        meta,
+        daysWorked: 0,
+        overtimeHours: 0,
+        wagesEarned: 0,
+        dailyFoodAdvance: 0,
+        weeklyFoodAdvance: 0,
+        cashAndCustomAdvance: 0,
+        totalAdvances: 0,
+        totalSettled: 0,
+        workerMap: new Map(),
+      };
+      bucketMap.set(meta.key, b);
+    }
+    return b;
+  };
+
+  const ensureWorker = (b: MutableBucket, emp: Employee): PeriodWorkerPaymentItem => {
+    let w = b.workerMap.get(emp.id);
+    if (!w) {
+      w = {
+        employee: emp,
+        effectiveDaysWorked: 0,
+        overtimeHours: 0,
+        totalEarned: 0,
+        totalAdvances: 0,
+        totalSettled: 0,
+        totalEmployeeExpenses: 0,
+        netPayable: 0,
+      };
+      b.workerMap.set(emp.id, w);
+    }
+    return w;
+  };
+
+  for (const rec of attendance) {
+    const emp = empMap.get(rec.employeeId);
+    if (!emp || !inRange(rec.date)) continue;
+    const b = ensureBucket(rec.date);
+    if (!b) continue;
+    const w = ensureWorker(b, emp);
+    const dayVal = rec.status === 'present' ? 1 : rec.status === 'half_day' ? 0.5 : 0;
+    const earned = (rec.dailyWageEarned || 0) + (rec.overtimePayEarned || 0);
+    b.daysWorked += dayVal;
+    b.overtimeHours += rec.overtimeHours || 0;
+    b.wagesEarned += earned;
+    w.effectiveDaysWorked += dayVal;
+    w.overtimeHours += rec.overtimeHours || 0;
+    w.totalEarned += earned;
+  }
+
+  for (const adv of advances) {
+    const emp = empMap.get(adv.employeeId);
+    if (!emp || !inRange(adv.date)) continue;
+    const b = ensureBucket(adv.date);
+    if (!b) continue;
+    const w = ensureWorker(b, emp);
+    if (adv.advanceType === 'daily_food') b.dailyFoodAdvance += adv.amount;
+    else if (adv.advanceType === 'weekly_food') b.weeklyFoodAdvance += adv.amount;
+    else b.cashAndCustomAdvance += adv.amount;
+    b.totalAdvances += adv.amount;
+    w.totalAdvances += adv.amount;
+  }
+
+  for (const stl of settlements) {
+    const emp = empMap.get(stl.employeeId);
+    if (!emp || !inRange(stl.settledDate)) continue;
+    const b = ensureBucket(stl.settledDate);
+    if (!b) continue;
+    const w = ensureWorker(b, emp);
+    b.totalSettled += stl.netPaid;
+    w.totalSettled += stl.netPaid;
+  }
+
+  const buckets: PayrollPeriodBucket[] = Array.from(bucketMap.values())
+    .sort((a, b) => b.meta.key.localeCompare(a.meta.key))
+    .map((b) => {
+      const workerPayments = Array.from(b.workerMap.values())
+        .map((w) => ({
+          ...w,
+          totalEmployeeExpenses: w.totalEarned + w.totalAdvances,
+          netPayable: w.totalEarned - w.totalAdvances - w.totalSettled,
+        }))
+        .sort(
+          (a, bItem) =>
+            bItem.totalEmployeeExpenses - a.totalEmployeeExpenses ||
+            a.employee.fullName.localeCompare(bItem.employee.fullName)
+        );
+
+      return {
+        periodKey: b.meta.key,
+        periodLabel: b.meta.label,
+        start: b.meta.start,
+        end: b.meta.end,
+        activeWorkerCount: workerPayments.length,
+        daysWorked: b.daysWorked,
+        overtimeHours: b.overtimeHours,
+        wagesEarned: b.wagesEarned,
+        dailyFoodAdvance: b.dailyFoodAdvance,
+        weeklyFoodAdvance: b.weeklyFoodAdvance,
+        cashAndCustomAdvance: b.cashAndCustomAdvance,
+        totalAdvances: b.totalAdvances,
+        totalSettled: b.totalSettled,
+        totalDisbursed: b.totalAdvances + b.totalSettled,
+        totalEmployeeExpenses: b.wagesEarned + b.totalAdvances,
+        netPayable: b.wagesEarned - b.totalAdvances - b.totalSettled,
+        workerPayments,
+      };
+    });
+
+  const totals = {
+    periodCount: buckets.length,
+    daysWorked: 0,
+    overtimeHours: 0,
+    wagesEarned: 0,
+    totalAdvances: 0,
+    totalSettled: 0,
+    totalDisbursed: 0,
+    totalEmployeeExpenses: 0,
+    netPayable: 0,
+  };
+
+  for (const b of buckets) {
+    totals.daysWorked += b.daysWorked;
+    totals.overtimeHours += b.overtimeHours;
+    totals.wagesEarned += b.wagesEarned;
+    totals.totalAdvances += b.totalAdvances;
+    totals.totalSettled += b.totalSettled;
+    totals.totalDisbursed += b.totalDisbursed;
+    totals.totalEmployeeExpenses += b.totalEmployeeExpenses;
+    totals.netPayable += b.netPayable;
+  }
+
+  return { granularity, buckets, totals };
+}
+
+export function buildPaymentDeletionAuditLog(params: {
+  id: string;
+  ownerId: string;
+  recordType: PaymentDeletionRecordType;
+  recordId: string;
+  employeeId: string;
+  empCode: string;
+  employeeName: string;
+  entryDate: string;
+  amount: number;
+  paymentMode?: string;
+  categoryLabel: string;
+  entrySummary: string;
+  deletedByName: string;
+  deletedByRole: 'admin' | 'supervisor';
+  deletedByEmail?: string;
+  nowIso?: string;
+}): PaymentDeletionAuditLog {
+  const nowIso = params.nowIso || new Date().toISOString();
+  const deletedDate = /^\d{4}-\d{2}-\d{2}/.test(nowIso)
+    ? nowIso.slice(0, 10)
+    : new Date().toISOString().slice(0, 10);
+
+  return {
+    id: params.id,
+    ownerId: params.ownerId,
+    recordType: params.recordType,
+    recordId: params.recordId,
+    employeeId: params.employeeId,
+    empCode: String(params.empCode || 'EMP').slice(0, 32),
+    employeeName: String(params.employeeName || 'Worker').slice(0, 100),
+    entryDate: String(params.entryDate || deletedDate).slice(0, 24),
+    amount: Number.isFinite(params.amount) ? Math.round(params.amount) : 0,
+    paymentMode: params.paymentMode ? String(params.paymentMode).slice(0, 32) : '',
+    categoryLabel: String(params.categoryLabel || 'Payment Entry').slice(0, 80),
+    entrySummary: String(params.entrySummary || '').slice(0, 300),
+    deletedAt: nowIso.slice(0, 40),
+    deletedDate,
+    deletedByName: String(params.deletedByName || 'Admin').slice(0, 100),
+    deletedByRole: params.deletedByRole,
+    deletedByEmail: params.deletedByEmail ? String(params.deletedByEmail).slice(0, 120) : '',
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+}
+
+export function buildPaymentDeletionAuditCsv(logs: PaymentDeletionAuditLog[]): string {
+  const headers = [
+    'Deletion Date',
+    'Deletion Timestamp',
+    'Deleted By',
+    'Role',
+    'Admin Email',
+    'Record Type',
+    'Emp Code',
+    'Worker Name',
+    'Original Entry Date',
+    'Category',
+    'Amount (INR)',
+    'Payment Mode',
+    'Summary',
+    'Deleted Record ID',
+  ];
+  const rows = logs.map((l) => [
+    l.deletedDate,
+    l.deletedAt,
+    l.deletedByName,
+    l.deletedByRole.toUpperCase(),
+    l.deletedByEmail || '',
+    l.recordType,
+    l.empCode,
+    l.employeeName,
+    l.entryDate,
+    l.categoryLabel,
+    l.amount,
+    l.paymentMode || '',
+    l.entrySummary,
+    l.recordId,
+  ]);
+  return [headers, ...rows].map((row) => row.map(escapeCsvCell).join(',')).join('\r\n');
+}
+
+
+

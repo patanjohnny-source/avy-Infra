@@ -61,7 +61,13 @@ import type {
   EmployeeRole,
   ExpenseCategory,
   FlatUnit,
+  PaymentDeletionAuditLog,
   PaymentMode,
+  PhotoInspectionReport,
+  PhotoReportItem,
+  PhotoReportPriority,
+  PhotoReportStatus,
+  PhotoReportType,
   Project,
   RemovedEmployeeBackup,
   SettlementEntry,
@@ -82,10 +88,12 @@ import {
   trimEmployeeBackupDocumentsForCloud,
 } from '../utils/employeeBackup';
 import {
+  buildPaymentDeletionAuditLog,
   computeDailyWage,
   computeEmployeePayroll,
   formatAdvanceWhatsappMessage,
   generateEmployeeCode,
+  getAdvanceCategoryLabel,
 } from '../utils/payroll';
 import {
   SPECIAL_FLOOR_PRESETS,
@@ -259,6 +267,11 @@ function loadLocalWorkspace(): WorkspaceSnapshot {
       teamMessages: Array.isArray(parsed.teamMessages)
         ? parsed.teamMessages
         : createSeedWorkspace('local-avy-infra').teamMessages,
+      paymentDeletionLogs: Array.isArray(parsed.paymentDeletionLogs)
+        ? parsed.paymentDeletionLogs
+        : [],
+      photoReports: Array.isArray(parsed.photoReports) ? parsed.photoReports : [],
+      photoReportItems: Array.isArray(parsed.photoReportItems) ? parsed.photoReportItems : [],
     };
   } catch {
     return createSeedWorkspace('local-avy-infra');
@@ -597,6 +610,7 @@ interface StoreContextValue extends WorkspaceSnapshot {
     proofImageDataUrl?: string;
     notes?: string;
   }) => Promise<SettlementEntry>;
+  deleteSettlement: (settlementId: string) => Promise<void>;
   updateAdvance: (
     advanceId: string,
     patch: Partial<{
@@ -739,6 +753,41 @@ interface StoreContextValue extends WorkspaceSnapshot {
     attachmentDataUrl?: string;
   }) => Promise<TeamMessage>;
   markTeamThreadRead: (threadId: string) => Promise<void>;
+
+  // Photo Marking & Inspection Reports (Curing & Site Issues)
+  savePhotoInspectionReport: (input: {
+    reportId?: string;
+    reportType: PhotoReportType;
+    projectId: string;
+    towerId: string;
+    floorLabel: string;
+    flatNumber: string;
+    areaName: string;
+    activityName: string;
+    reportDate: string;
+    reportedAt?: string;
+    summaryNotes: string;
+    status: PhotoReportStatus;
+    priority: PhotoReportPriority;
+    items: Array<{
+      id?: string;
+      caption?: string;
+      originalPhotoDataUrl: string;
+      annotatedPhotoDataUrl: string;
+      annotationsJson: string;
+      markerCount: number;
+    }>;
+  }) => Promise<{ report: PhotoInspectionReport; items: PhotoReportItem[] }>;
+  updatePhotoReportStatus: (
+    reportId: string,
+    patch: Partial<{
+      status: PhotoReportStatus;
+      priority: PhotoReportPriority;
+      summaryNotes: string;
+    }>
+  ) => Promise<void>;
+  deletePhotoInspectionReport: (reportId: string) => Promise<void>;
+  deletePhotoReportItem: (reportId: string, itemId: string) => Promise<void>;
 }
 
 const StoreContext = createContext<StoreContextValue | null>(null);
@@ -826,6 +875,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       billing_docs: false,
       company_documents: false,
       team_messages: false,
+      payment_deletion_logs: false,
+      photo_reports: false,
+      photo_report_items: false,
     };
 
     const markLoaded = (key: keyof typeof loadedFlags) => {
@@ -911,6 +963,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     attachCollection<BillingDocument>('billing_docs', 'billingDocuments');
     attachCollection<CompanyDocument>('company_documents', 'companyDocuments');
     attachCollection<TeamMessage>('team_messages', 'teamMessages');
+    attachCollection<PaymentDeletionAuditLog>('payment_deletion_logs', 'paymentDeletionLogs');
+    attachCollection<PhotoInspectionReport>('photo_reports', 'photoReports');
+    attachCollection<PhotoReportItem>('photo_report_items', 'photoReportItems');
 
     return () => {
       unsubs.forEach((u) => u());
@@ -1038,6 +1093,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       await seedCollection('billing_docs', payload.billingDocuments);
       await seedCollection('company_documents', payload.companyDocuments);
       await seedCollection('team_messages', payload.teamMessages);
+      await seedCollection('payment_deletion_logs', payload.paymentDeletionLogs);
+      await seedCollection('photo_reports', payload.photoReports);
+      await seedCollection('photo_report_items', payload.photoReportItems);
     } catch (err) {
       setSyncError(err instanceof Error ? err.message : 'Cloud sync failed');
       handleFirestoreError(err, OperationType.WRITE, 'seedCloudFromLocal');
@@ -3128,19 +3186,19 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           ...rawBackup,
           documents: cloudDocuments,
         };
+        const safeJoiningDate = clampString(cloudBackup.joiningDate, 24);
+        const safeRemovedAt = clampString(cloudBackup.removedAt, 40);
+        const safeEmployeeId = sanitizeId(cloudBackup.employeeId);
         try {
           await setDoc(doc(db, 'employee_backups', cloudBackup.id), {
             ownerId: ownerUid,
-            employeeId: cloudBackup.employeeId,
+            employeeId: safeEmployeeId,
             empCode: clampString(cloudBackup.empCode, 32) || 'EMP',
             fullName: clampString(cloudBackup.fullName, 100) || 'Worker',
             role: cloudBackup.role,
             phone: clampString(cloudBackup.phone, 24) || 'N/A',
-            joiningDate:
-              cloudBackup.joiningDate && cloudBackup.joiningDate.length >= 8
-                ? clampString(cloudBackup.joiningDate, 24)
-                : getTodayIso(),
-            removedAt: cloudBackup.removedAt,
+            joiningDate: safeJoiningDate.length >= 8 ? safeJoiningDate : getTodayIso(),
+            removedAt: safeRemovedAt.length >= 8 ? safeRemovedAt : new Date().toISOString(),
             removedByName: clampString(cloudBackup.removedByName, 100) || 'Admin',
             removalReason: clampString(cloudBackup.removalReason, 300),
             employeeSnapshot: stripUndefinedDeep(cloudBackup.employeeSnapshot),
@@ -3148,26 +3206,30 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             summary: stripUndefinedDeep(cloudBackup.summary),
             ...tsCreate(),
           });
-
-          await deleteDoc(doc(db, 'employees', emp.id));
-
-          if (emp.qrToken && emp.qrToken.length >= 16) {
-            try {
-              await deleteDoc(doc(db, 'qr_passes', emp.qrToken));
-            } catch {
-              // Non-blocking if QR pass doc was never created
-            }
-          }
-
-          for (const docId of archivedDocIds) {
-            try {
-              await deleteDoc(doc(db, 'employee_docs', docId));
-            } catch {
-              // Non-blocking cleanup for archived docs
-            }
-          }
         } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, `employee_backups/${cloudBackup.id}`);
+          handleFirestoreError(err, OperationType.CREATE, `employee_backups/${cloudBackup.id}`);
+        }
+
+        try {
+          await deleteDoc(doc(db, 'employees', emp.id));
+        } catch (err) {
+          handleFirestoreError(err, OperationType.DELETE, `employees/${emp.id}`);
+        }
+
+        if (emp.qrToken && emp.qrToken.length >= 16) {
+          try {
+            await deleteDoc(doc(db, 'qr_passes', emp.qrToken));
+          } catch {
+            // Non-blocking if QR pass doc was never created
+          }
+        }
+
+        for (const docId of archivedDocIds) {
+          try {
+            await deleteDoc(doc(db, 'employee_docs', docId));
+          } catch {
+            // Non-blocking cleanup for archived docs
+          }
         }
         return cloudBackup;
       } else {
@@ -3221,19 +3283,25 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       const isStoredBackup = (workspace.removedEmployees || []).some((b) => b.id === backup.id);
 
       if (cloudConnected) {
+        const safeEmpCode = clampString(sanitizeId(employee.empCode), 32);
+        const safePhone = clampString(employee.phone, 24);
+        const safeJoining = clampString(employee.joiningDate, 24);
         try {
           await setDoc(doc(db, 'employees', employee.id), {
             ownerId: ownerUid,
-            empCode: clampString(employee.empCode, 32),
-            fullName: clampString(employee.fullName, 100),
+            empCode: safeEmpCode.length >= 3 ? safeEmpCode : 'AVY-EMP',
+            fullName: clampString(employee.fullName, 100) || 'Worker',
             role: employee.role,
-            phone: clampString(employee.phone, 24) || '9000000000',
+            phone: safePhone.length >= 7 ? safePhone : '9000000000',
             alternatePhone: clampString(employee.alternatePhone, 24),
             email: clampString(employee.email, 120),
-            joiningDate: clampString(employee.joiningDate, 24) || getTodayIso(),
-            dailyRate: Number(employee.dailyRate) || 0,
-            overtimeRate: Number(employee.overtimeRate) || 0,
-            foodAllowanceDaily: Number(employee.foodAllowanceDaily) || 0,
+            joiningDate: safeJoining.length >= 8 ? safeJoining : getTodayIso(),
+            dailyRate: Math.max(0, Math.min(100000, Number(employee.dailyRate) || 0)),
+            overtimeRate: Math.max(0, Math.min(50000, Number(employee.overtimeRate) || 0)),
+            foodAllowanceDaily: Math.max(
+              0,
+              Math.min(10000, Number(employee.foodAllowanceDaily) || 0)
+            ),
             aadharRef: clampString(employee.aadharRef, 40),
             pfNumber: clampString(employee.pfNumber, 60),
             esiNumber: clampString(employee.esiNumber, 60),
@@ -3267,17 +3335,21 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
               title: clampString(d.title, 100) || 'Document',
               fileName: clampString(d.fileName, 160) || 'document.pdf',
               mimeType: clampString(d.mimeType, 80) || 'application/pdf',
-              sizeBytes: Math.max(1, Number(d.sizeBytes) || 1),
-              dataUrl: d.dataUrl,
+              sizeBytes: Math.min(600000, Math.max(1, Number(d.sizeBytes) || 1)),
+              dataUrl: d.dataUrl.slice(0, 850000),
               ...tsCreate(),
             });
           }
-
-          if (isStoredBackup) {
-            await deleteDoc(doc(db, 'employee_backups', backup.id));
-          }
         } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, `employees/${employee.id}`);
+          handleFirestoreError(err, OperationType.CREATE, `employees/${employee.id}`);
+        }
+
+        if (isStoredBackup) {
+          try {
+            await deleteDoc(doc(db, 'employee_backups', backup.id));
+          } catch (err) {
+            handleFirestoreError(err, OperationType.DELETE, `employee_backups/${backup.id}`);
+          }
         }
       } else {
         setWorkspace((prev) => ({
@@ -3846,9 +3918,64 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         (a) => a.id !== docId && !(a.date === date && a.employeeId === employeeId)
       );
 
+      const nowIso = new Date().toISOString();
+      const totalEarned = existing
+        ? (existing.dailyWageEarned || 0) + (existing.overtimePayEarned || 0)
+        : 0;
+      const auditId = sanitizeId(`pdel_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
+      const actorName =
+        session?.displayName || user?.displayName || user?.email || 'AVY INFRA Admin';
+      const actorRole: 'admin' | 'supervisor' =
+        session?.role === 'supervisor' ? 'supervisor' : 'admin';
+      const auditLog = existing
+        ? buildPaymentDeletionAuditLog({
+            id: auditId,
+            ownerId: ownerUid,
+            recordType: 'attendance_wage',
+            recordId: existing.id,
+            employeeId: existing.employeeId,
+            empCode: existing.empCode,
+            employeeName: existing.employeeName,
+            entryDate: existing.date,
+            amount: totalEarned,
+            paymentMode: 'daily_wage',
+            categoryLabel: `Attendance (${existing.status})`,
+            entrySummary: `${existing.projectName || 'Site'} · Wage ₹${existing.dailyWageEarned || 0} + OT ₹${existing.overtimePayEarned || 0} (${existing.overtimeHours || 0}h)`,
+            deletedByName: actorName,
+            deletedByRole: actorRole,
+            deletedByEmail: user?.email || '',
+            nowIso,
+          })
+        : null;
+
       if (cloudConnected) {
         try {
-          await deleteDoc(doc(db, 'attendance', docId));
+          if (auditLog) {
+            const batch = writeBatch(db);
+            batch.delete(doc(db, 'attendance', docId));
+            batch.set(doc(db, 'payment_deletion_logs', auditLog.id), {
+              ownerId: ownerUid,
+              recordType: auditLog.recordType,
+              recordId: auditLog.recordId,
+              employeeId: auditLog.employeeId,
+              empCode: auditLog.empCode,
+              employeeName: auditLog.employeeName,
+              entryDate: auditLog.entryDate,
+              amount: auditLog.amount,
+              paymentMode: auditLog.paymentMode || '',
+              categoryLabel: auditLog.categoryLabel,
+              entrySummary: auditLog.entrySummary,
+              deletedAt: auditLog.deletedAt,
+              deletedDate: auditLog.deletedDate,
+              deletedByName: auditLog.deletedByName,
+              deletedByRole: auditLog.deletedByRole,
+              deletedByEmail: auditLog.deletedByEmail || '',
+              ...tsCreate(),
+            });
+            await batch.commit();
+          } else {
+            await deleteDoc(doc(db, 'attendance', docId));
+          }
           if (employee?.qrToken && employee.qrToken.length >= 16) {
             await upsertCloudQrPass(employee, employee.qrToken, { attendance: nextAttendance });
           }
@@ -3861,12 +3988,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           attendance: prev.attendance.filter(
             (a) => a.id !== docId && !(a.date === date && a.employeeId === employeeId)
           ),
+          paymentDeletionLogs: auditLog
+            ? [auditLog, ...(prev.paymentDeletionLogs || [])]
+            : prev.paymentDeletionLogs || [],
         }));
       }
     },
     [
       cloudConnected,
+      ownerUid,
       session,
+      user,
       workspace.employees,
       workspace.attendance,
       upsertCloudQrPass,
@@ -4707,9 +4839,66 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       if (session && session.role !== 'admin') {
         throw new Error('Only Admin can delete advance entries.');
       }
+      const existing = workspace.advances.find((a) => a.id === advanceId);
+      const nowIso = new Date().toISOString();
+      const auditId = sanitizeId(`pdel_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
+      const actorName =
+        session?.displayName || user?.displayName || user?.email || 'AVY INFRA Admin';
+      const auditLog = existing
+        ? buildPaymentDeletionAuditLog({
+            id: auditId,
+            ownerId: ownerUid,
+            recordType: 'advance',
+            recordId: existing.id,
+            employeeId: existing.employeeId,
+            empCode: existing.empCode,
+            employeeName: existing.employeeName,
+            entryDate: existing.date,
+            amount: existing.amount,
+            paymentMode: existing.paymentMode,
+            categoryLabel: getAdvanceCategoryLabel(existing),
+            entrySummary: [
+              existing.projectName ? `${existing.projectName}${existing.towerName ? ` / ${existing.towerName}` : ''}` : '',
+              existing.transactionId ? `Txn ${existing.transactionId}` : '',
+              existing.notes || '',
+            ]
+              .filter(Boolean)
+              .join(' · ') || 'Advance entry deleted by Admin',
+            deletedByName: actorName,
+            deletedByRole: 'admin',
+            deletedByEmail: user?.email || '',
+            nowIso,
+          })
+        : null;
+
       if (cloudConnected) {
         try {
-          await deleteDoc(doc(db, 'advances', advanceId));
+          if (auditLog) {
+            const batch = writeBatch(db);
+            batch.delete(doc(db, 'advances', advanceId));
+            batch.set(doc(db, 'payment_deletion_logs', auditLog.id), {
+              ownerId: ownerUid,
+              recordType: auditLog.recordType,
+              recordId: auditLog.recordId,
+              employeeId: auditLog.employeeId,
+              empCode: auditLog.empCode,
+              employeeName: auditLog.employeeName,
+              entryDate: auditLog.entryDate,
+              amount: auditLog.amount,
+              paymentMode: auditLog.paymentMode || '',
+              categoryLabel: auditLog.categoryLabel,
+              entrySummary: auditLog.entrySummary,
+              deletedAt: auditLog.deletedAt,
+              deletedDate: auditLog.deletedDate,
+              deletedByName: auditLog.deletedByName,
+              deletedByRole: auditLog.deletedByRole,
+              deletedByEmail: auditLog.deletedByEmail || '',
+              ...tsCreate(),
+            });
+            await batch.commit();
+          } else {
+            await deleteDoc(doc(db, 'advances', advanceId));
+          }
         } catch (err) {
           handleFirestoreError(err, OperationType.DELETE, `advances/${advanceId}`);
         }
@@ -4717,10 +4906,95 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         setWorkspace((prev) => ({
           ...prev,
           advances: prev.advances.filter((a) => a.id !== advanceId),
+          paymentDeletionLogs: auditLog
+            ? [auditLog, ...(prev.paymentDeletionLogs || [])]
+            : prev.paymentDeletionLogs || [],
         }));
       }
     },
-    [cloudConnected, session]
+    [cloudConnected, ownerUid, session, user, workspace.advances]
+  );
+
+  const deleteSettlement = useCallback(
+    async (settlementId: string): Promise<void> => {
+      if (session && session.role !== 'admin') {
+        throw new Error('Only Admin can delete salary settlements.');
+      }
+      const existing = workspace.settlements.find((s) => s.id === settlementId);
+      const nowIso = new Date().toISOString();
+      const auditId = sanitizeId(`pdel_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
+      const actorName =
+        session?.displayName || user?.displayName || user?.email || 'AVY INFRA Admin';
+      const auditLog = existing
+        ? buildPaymentDeletionAuditLog({
+            id: auditId,
+            ownerId: ownerUid,
+            recordType: 'settlement',
+            recordId: existing.id,
+            employeeId: existing.employeeId,
+            empCode: existing.empCode,
+            employeeName: existing.employeeName,
+            entryDate: existing.settledDate,
+            amount: existing.netPaid,
+            paymentMode: existing.paymentMode,
+            categoryLabel: 'Salary Settlement',
+            entrySummary: [
+              `Period ${existing.periodStart} to ${existing.periodEnd}`,
+              `Gross ₹${existing.grossWages} + OT ₹${existing.overtimePay}`,
+              existing.transactionId ? `Txn ${existing.transactionId}` : '',
+              existing.notes || '',
+            ]
+              .filter(Boolean)
+              .join(' · '),
+            deletedByName: actorName,
+            deletedByRole: 'admin',
+            deletedByEmail: user?.email || '',
+            nowIso,
+          })
+        : null;
+
+      if (cloudConnected) {
+        try {
+          if (auditLog) {
+            const batch = writeBatch(db);
+            batch.delete(doc(db, 'settlements', settlementId));
+            batch.set(doc(db, 'payment_deletion_logs', auditLog.id), {
+              ownerId: ownerUid,
+              recordType: auditLog.recordType,
+              recordId: auditLog.recordId,
+              employeeId: auditLog.employeeId,
+              empCode: auditLog.empCode,
+              employeeName: auditLog.employeeName,
+              entryDate: auditLog.entryDate,
+              amount: auditLog.amount,
+              paymentMode: auditLog.paymentMode || '',
+              categoryLabel: auditLog.categoryLabel,
+              entrySummary: auditLog.entrySummary,
+              deletedAt: auditLog.deletedAt,
+              deletedDate: auditLog.deletedDate,
+              deletedByName: auditLog.deletedByName,
+              deletedByRole: auditLog.deletedByRole,
+              deletedByEmail: auditLog.deletedByEmail || '',
+              ...tsCreate(),
+            });
+            await batch.commit();
+          } else {
+            await deleteDoc(doc(db, 'settlements', settlementId));
+          }
+        } catch (err) {
+          handleFirestoreError(err, OperationType.DELETE, `settlements/${settlementId}`);
+        }
+      } else {
+        setWorkspace((prev) => ({
+          ...prev,
+          settlements: prev.settlements.filter((s) => s.id !== settlementId),
+          paymentDeletionLogs: auditLog
+            ? [auditLog, ...(prev.paymentDeletionLogs || [])]
+            : prev.paymentDeletionLogs || [],
+        }));
+      }
+    },
+    [cloudConnected, ownerUid, session, user, workspace.settlements]
   );
 
   const addDailySiteLog = useCallback(
@@ -5599,6 +5873,320 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     [cloudConnected, session, workspace.teamMessages]
   );
 
+  const savePhotoInspectionReport = useCallback<StoreContextValue['savePhotoInspectionReport']>(
+    async (input) => {
+      if (session?.role === 'employee') {
+        throw new Error('Employee login cannot create or edit inspection photo reports.');
+      }
+      const proj = workspace.projects.find((p) => p.id === input.projectId);
+      const twr = workspace.towers.find((t) => t.id === input.towerId);
+      if (!proj || !twr) {
+        throw new Error('Please select a valid project and tower for this photo report.');
+      }
+      if (session?.role === 'supervisor' && !canAccessTower(session, twr.id)) {
+        throw new Error('Supervisors can only submit photo reports for their assigned tower.');
+      }
+      if (!input.items || input.items.length === 0) {
+        throw new Error('Add at least one annotated photo to save this report.');
+      }
+
+      const nowIso = new Date().toISOString();
+      const existingReport = input.reportId
+        ? (workspace.photoReports || []).find((r) => r.id === input.reportId)
+        : undefined;
+      const reportId =
+        existingReport?.id ||
+        sanitizeId(`phrep_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
+
+      const cleanReport: PhotoInspectionReport = {
+        id: reportId,
+        ownerId: ownerUid,
+        reportType: input.reportType === 'curing' ? 'curing' : 'issue',
+        projectId: proj.id,
+        projectName: clampString(proj.name, 120) || 'Project',
+        towerId: twr.id,
+        towerName: clampString(twr.name, 80) || 'Tower',
+        floorLabel: clampString(input.floorLabel.trim() || 'Ground Floor', 60),
+        flatNumber: clampString(input.flatNumber.trim() || 'Common', 32),
+        areaName: clampString(input.areaName.trim() || 'Bathroom Flooring', 80),
+        activityName: clampString(
+          input.activityName.trim() ||
+            (input.reportType === 'curing' ? 'Flooring Curing' : 'Tile & Level Inspection'),
+          100
+        ),
+        reportDate: clampString(input.reportDate || getTodayIso(), 24),
+        reportedAt: clampString(input.reportedAt || nowIso, 40),
+        reportedByName: clampString(
+          session?.displayName || user?.displayName || 'AVY INFRA Admin',
+          100
+        ),
+        reportedByRole: session?.role === 'supervisor' ? 'supervisor' : 'admin',
+        summaryNotes: clampString(input.summaryNotes || '', 600),
+        status: input.status,
+        priority: input.priority,
+        photoCount: Math.min(50, input.items.length),
+        createdAt: existingReport?.createdAt || nowIso,
+        updatedAt: nowIso,
+      };
+
+      const existingItems = (workspace.photoReportItems || []).filter(
+        (i) => i.reportId === reportId
+      );
+      const existingItemMap = new Map<string, PhotoReportItem>(
+        existingItems.map((item) => [item.id, item])
+      );
+
+      const nextItems: PhotoReportItem[] = input.items.slice(0, 50).map((it, idx) => {
+        const matchedExisting = it.id ? existingItemMap.get(it.id) : undefined;
+        const itemId =
+          matchedExisting?.id ||
+          sanitizeId(`phitm_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 5)}`);
+        return {
+          id: itemId,
+          ownerId: ownerUid,
+          reportId,
+          sortOrder: idx,
+          caption: clampString(it.caption || '', 200),
+          originalPhotoDataUrl: (
+            matchedExisting?.originalPhotoDataUrl ||
+            it.originalPhotoDataUrl ||
+            ''
+          ).slice(0, 395000),
+          annotatedPhotoDataUrl: (it.annotatedPhotoDataUrl || it.originalPhotoDataUrl || '').slice(
+            0,
+            435000
+          ),
+          annotationsJson: (it.annotationsJson || '{}').slice(0, 135000),
+          markerCount: Math.max(0, Math.min(200, Math.round(Number(it.markerCount) || 0))),
+          createdAt: matchedExisting?.createdAt || nowIso,
+          updatedAt: nowIso,
+        };
+      });
+
+      const nextIds = new Set(nextItems.map((i) => i.id));
+      const removedItems = existingItems.filter((i) => !nextIds.has(i.id));
+
+      if (cloudConnected) {
+        try {
+          if (existingReport) {
+            await updateDoc(doc(db, 'photo_reports', reportId), {
+              reportType: cleanReport.reportType,
+              floorLabel: cleanReport.floorLabel,
+              flatNumber: cleanReport.flatNumber,
+              areaName: cleanReport.areaName,
+              activityName: cleanReport.activityName,
+              reportDate: cleanReport.reportDate,
+              reportedAt: cleanReport.reportedAt,
+              reportedByName: cleanReport.reportedByName,
+              reportedByRole: cleanReport.reportedByRole,
+              summaryNotes: cleanReport.summaryNotes,
+              status: cleanReport.status,
+              priority: cleanReport.priority,
+              photoCount: cleanReport.photoCount,
+              ...tsUpdate(),
+            });
+          } else {
+            await setDoc(doc(db, 'photo_reports', reportId), {
+              ownerId: ownerUid,
+              reportType: cleanReport.reportType,
+              projectId: cleanReport.projectId,
+              projectName: cleanReport.projectName,
+              towerId: cleanReport.towerId,
+              towerName: cleanReport.towerName,
+              floorLabel: cleanReport.floorLabel,
+              flatNumber: cleanReport.flatNumber,
+              areaName: cleanReport.areaName,
+              activityName: cleanReport.activityName,
+              reportDate: cleanReport.reportDate,
+              reportedAt: cleanReport.reportedAt,
+              reportedByName: cleanReport.reportedByName,
+              reportedByRole: cleanReport.reportedByRole,
+              summaryNotes: cleanReport.summaryNotes,
+              status: cleanReport.status,
+              priority: cleanReport.priority,
+              photoCount: cleanReport.photoCount,
+              ...tsCreate(),
+            });
+          }
+
+          for (const rem of removedItems) {
+            await deleteDoc(doc(db, 'photo_report_items', rem.id));
+          }
+
+          for (const item of nextItems) {
+            if (existingItemMap.has(item.id)) {
+              await updateDoc(doc(db, 'photo_report_items', item.id), {
+                sortOrder: item.sortOrder,
+                caption: item.caption || '',
+                annotatedPhotoDataUrl: item.annotatedPhotoDataUrl,
+                annotationsJson: item.annotationsJson,
+                markerCount: item.markerCount,
+                ...tsUpdate(),
+              });
+            } else {
+              await setDoc(doc(db, 'photo_report_items', item.id), {
+                ownerId: ownerUid,
+                reportId,
+                sortOrder: item.sortOrder,
+                caption: item.caption || '',
+                originalPhotoDataUrl: item.originalPhotoDataUrl,
+                annotatedPhotoDataUrl: item.annotatedPhotoDataUrl,
+                annotationsJson: item.annotationsJson,
+                markerCount: item.markerCount,
+                ...tsCreate(),
+              });
+            }
+          }
+        } catch (err) {
+          handleFirestoreError(err, OperationType.WRITE, `photo_reports/${reportId}`);
+        }
+      } else {
+        setWorkspace((prev) => ({
+          ...prev,
+          photoReports: existingReport
+            ? (prev.photoReports || []).map((r) => (r.id === reportId ? cleanReport : r))
+            : [cleanReport, ...(prev.photoReports || [])],
+          photoReportItems: [
+            ...(prev.photoReportItems || []).filter((i) => i.reportId !== reportId),
+            ...nextItems,
+          ],
+        }));
+      }
+
+      return { report: cleanReport, items: nextItems };
+    },
+    [
+      cloudConnected,
+      ownerUid,
+      session,
+      user,
+      workspace.photoReportItems,
+      workspace.photoReports,
+      workspace.projects,
+      workspace.towers,
+    ]
+  );
+
+  const updatePhotoReportStatus = useCallback<StoreContextValue['updatePhotoReportStatus']>(
+    async (reportId, patch) => {
+      if (session?.role === 'employee') {
+        throw new Error('Employee login cannot update inspection photo reports.');
+      }
+      const existing = (workspace.photoReports || []).find((r) => r.id === reportId);
+      if (!existing) return;
+      if (session?.role === 'supervisor' && !canAccessTower(session, existing.towerId)) {
+        throw new Error('Supervisors can only update photo reports for their assigned tower.');
+      }
+      const nowIso = new Date().toISOString();
+      const nextStatus = patch.status ?? existing.status;
+      const nextPriority = patch.priority ?? existing.priority;
+      const nextSummary =
+        patch.summaryNotes !== undefined
+          ? clampString(patch.summaryNotes, 600)
+          : existing.summaryNotes;
+
+      if (cloudConnected) {
+        try {
+          await updateDoc(doc(db, 'photo_reports', reportId), {
+            status: nextStatus,
+            priority: nextPriority,
+            summaryNotes: nextSummary,
+            ...tsUpdate(),
+          });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.UPDATE, `photo_reports/${reportId}`);
+        }
+      } else {
+        setWorkspace((prev) => ({
+          ...prev,
+          photoReports: (prev.photoReports || []).map((r) =>
+            r.id === reportId
+              ? {
+                  ...r,
+                  status: nextStatus,
+                  priority: nextPriority,
+                  summaryNotes: nextSummary,
+                  updatedAt: nowIso,
+                }
+              : r
+          ),
+        }));
+      }
+    },
+    [cloudConnected, session, workspace.photoReports]
+  );
+
+  const deletePhotoInspectionReport = useCallback(
+    async (reportId: string): Promise<void> => {
+      if (session && session.role !== 'admin') {
+        throw new Error('Only Admin can delete photo inspection reports.');
+      }
+      const childItems = (workspace.photoReportItems || []).filter(
+        (i) => i.reportId === reportId
+      );
+      if (cloudConnected) {
+        try {
+          const batch = writeBatch(db);
+          for (const item of childItems) {
+            batch.delete(doc(db, 'photo_report_items', item.id));
+          }
+          batch.delete(doc(db, 'photo_reports', reportId));
+          await batch.commit();
+        } catch (err) {
+          handleFirestoreError(err, OperationType.DELETE, `photo_reports/${reportId}`);
+        }
+      } else {
+        setWorkspace((prev) => ({
+          ...prev,
+          photoReports: (prev.photoReports || []).filter((r) => r.id !== reportId),
+          photoReportItems: (prev.photoReportItems || []).filter((i) => i.reportId !== reportId),
+        }));
+      }
+    },
+    [cloudConnected, session, workspace.photoReportItems]
+  );
+
+  const deletePhotoReportItem = useCallback(
+    async (reportId: string, itemId: string): Promise<void> => {
+      if (session && session.role !== 'admin') {
+        throw new Error('Only Admin can delete photos from saved reports.');
+      }
+      const existing = (workspace.photoReports || []).find((r) => r.id === reportId);
+      const remainingCount = Math.max(
+        0,
+        (workspace.photoReportItems || []).filter(
+          (i) => i.reportId === reportId && i.id !== itemId
+        ).length
+      );
+      const nowIso = new Date().toISOString();
+
+      if (cloudConnected) {
+        try {
+          const batch = writeBatch(db);
+          batch.delete(doc(db, 'photo_report_items', itemId));
+          if (existing) {
+            batch.update(doc(db, 'photo_reports', reportId), {
+              photoCount: remainingCount,
+              ...tsUpdate(),
+            });
+          }
+          await batch.commit();
+        } catch (err) {
+          handleFirestoreError(err, OperationType.DELETE, `photo_report_items/${itemId}`);
+        }
+      } else {
+        setWorkspace((prev) => ({
+          ...prev,
+          photoReportItems: (prev.photoReportItems || []).filter((i) => i.id !== itemId),
+          photoReports: (prev.photoReports || []).map((r) =>
+            r.id === reportId ? { ...r, photoCount: remainingCount, updatedAt: nowIso } : r
+          ),
+        }));
+      }
+    },
+    [cloudConnected, session, workspace.photoReportItems, workspace.photoReports]
+  );
+
   const value = useMemo<StoreContextValue>(
     () => ({
       ...workspace,
@@ -5659,6 +6247,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       reviewSupervisorExpense,
       deleteExpense,
       recordSettlement,
+      deleteSettlement,
       updateAdvance,
       deleteAdvance,
       addDailySiteLog,
@@ -5672,6 +6261,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       deleteCompanyDocument,
       sendTeamMessage,
       markTeamThreadRead,
+      savePhotoInspectionReport,
+      updatePhotoReportStatus,
+      deletePhotoInspectionReport,
+      deletePhotoReportItem,
     }),
     [
       workspace,
@@ -5732,6 +6325,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       reviewSupervisorExpense,
       deleteExpense,
       recordSettlement,
+      deleteSettlement,
       updateAdvance,
       deleteAdvance,
       addDailySiteLog,
@@ -5745,6 +6339,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       deleteCompanyDocument,
       sendTeamMessage,
       markTeamThreadRead,
+      savePhotoInspectionReport,
+      updatePhotoReportStatus,
+      deletePhotoInspectionReport,
+      deletePhotoReportItem,
     ]
   );
 

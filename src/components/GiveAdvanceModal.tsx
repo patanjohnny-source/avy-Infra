@@ -20,6 +20,7 @@ import {
 interface GiveAdvanceModalProps {
   isOpen: boolean;
   preselectedEmployeeId?: string;
+  preselectedAdvanceType?: AdvanceType;
   onClose: () => void;
   onTriggerWhatsapp: (payload: WhatsappMessagePayload) => void;
 }
@@ -27,6 +28,7 @@ interface GiveAdvanceModalProps {
 export function GiveAdvanceModal({
   isOpen,
   preselectedEmployeeId,
+  preselectedAdvanceType,
   onClose,
   onTriggerWhatsapp,
 }: GiveAdvanceModalProps) {
@@ -95,13 +97,17 @@ export function GiveAdvanceModal({
     setProjectId(emp?.currentProjectId || projects[0]?.id || '');
     setTowerId(emp?.currentTowerId || '');
     setDate(todayIso);
-    if (isSun) {
-      setAdvanceType('weekly_food');
+    const desiredType: AdvanceType =
+      preselectedAdvanceType || (isSun ? 'weekly_food' : 'daily_food');
+    setAdvanceType(desiredType);
+    if (desiredType === 'weekly_food') {
       setAmount(String((emp?.foodAllowanceDaily || 150) * 6));
       setNotes('Sunday weekly food advance');
-    } else {
-      setAdvanceType('daily_food');
+    } else if (desiredType === 'daily_food') {
       setAmount(emp ? String(emp.foodAllowanceDaily || 150) : '150');
+      setNotes('');
+    } else {
+      setAmount('500');
       setNotes('');
     }
     setCustomCategory('');
@@ -114,7 +120,7 @@ export function GiveAdvanceModal({
     setError('');
     setSendWhatsappAfter(true);
     setRequestAdminApproval(true);
-  }, [isOpen, preselectedEmployeeId]);
+  }, [isOpen, preselectedEmployeeId, preselectedAdvanceType]);
 
   const projectTowers = useMemo(
     () => towers.filter((t) => t.projectId === projectId),

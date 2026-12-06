@@ -516,6 +516,78 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerId", "employeeId", "empCode", "fullName", "role", "phone", "joiningDate", "removedAt", "removedByName", "employeeSnapshot", "documents", "summary", "createdAt", "updatedAt"]
+    },
+    "PaymentDeletionAuditLog": {
+      "title": "PaymentDeletionAuditLog",
+      "description": "Immutable audit trail recording date, timestamp, deleted payment details, and admin identity whenever a payment record is deleted.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recordType": { "type": "string", "enum": ["advance", "settlement", "attendance_wage"] },
+        "recordId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "employeeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "empCode": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "employeeName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "entryDate": { "type": "string", "minLength": 8, "maxLength": 24 },
+        "amount": { "type": "number" },
+        "paymentMode": { "type": "string", "minLength": 0, "maxLength": 32 },
+        "categoryLabel": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "entrySummary": { "type": "string", "minLength": 0, "maxLength": 300 },
+        "deletedAt": { "type": "string", "minLength": 8, "maxLength": 40 },
+        "deletedDate": { "type": "string", "minLength": 8, "maxLength": 24 },
+        "deletedByName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "deletedByRole": { "type": "string", "enum": ["admin", "supervisor"] },
+        "deletedByEmail": { "type": "string", "minLength": 0, "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "recordType", "recordId", "employeeId", "empCode", "employeeName", "entryDate", "amount", "categoryLabel", "entrySummary", "deletedAt", "deletedDate", "deletedByName", "deletedByRole", "createdAt", "updatedAt"]
+    },
+    "PhotoInspectionReport": {
+      "title": "PhotoInspectionReport",
+      "description": "Multi-photo Curing Photo Report or Site Issue Report anchored to Project, Tower, Floor, Flat, Area, and Activity.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reportType": { "type": "string", "enum": ["curing", "issue"] },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "towerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "towerName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "floorLabel": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "flatNumber": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "areaName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "activityName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "reportDate": { "type": "string", "minLength": 8, "maxLength": 24 },
+        "reportedAt": { "type": "string", "minLength": 8, "maxLength": 40 },
+        "reportedByName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "reportedByRole": { "type": "string", "enum": ["admin", "supervisor"] },
+        "summaryNotes": { "type": "string", "minLength": 0, "maxLength": 600 },
+        "status": { "type": "string", "enum": ["open", "curing_in_progress", "completed", "rectified"] },
+        "priority": { "type": "string", "enum": ["low", "medium", "high"] },
+        "photoCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "reportType", "projectId", "projectName", "towerId", "towerName", "floorLabel", "flatNumber", "areaName", "activityName", "reportDate", "reportedAt", "reportedByName", "reportedByRole", "status", "priority", "photoCount", "createdAt", "updatedAt"]
+    },
+    "PhotoReportItem": {
+      "title": "PhotoReportItem",
+      "description": "Individual photo inside a Curing or Issue Report storing separate original photo, annotated JPG, and editable vector annotations JSON.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reportId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sortOrder": { "type": "number" },
+        "caption": { "type": "string", "minLength": 0, "maxLength": 200 },
+        "originalPhotoDataUrl": { "type": "string", "minLength": 1, "maxLength": 400000 },
+        "annotatedPhotoDataUrl": { "type": "string", "minLength": 1, "maxLength": 440000 },
+        "annotationsJson": { "type": "string", "minLength": 2, "maxLength": 140000 },
+        "markerCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "reportId", "sortOrder", "originalPhotoDataUrl", "annotatedPhotoDataUrl", "annotationsJson", "markerCount", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -590,6 +662,18 @@
     "/team_messages/{messageId}": {
       "schema": { "$ref": "#/entities/TeamMessage" },
       "description": "In-app team messenger threads for Admin, Supervisors, and Employees."
+    },
+    "/payment_deletion_logs/{logId}": {
+      "schema": { "$ref": "#/entities/PaymentDeletionAuditLog" },
+      "description": "Immutable admin audit trail logging deleted payment records."
+    },
+    "/photo_reports/{reportId}": {
+      "schema": { "$ref": "#/entities/PhotoInspectionReport" },
+      "description": "Curing Photo Reports and Site Issue Reports with project/tower/flat metadata."
+    },
+    "/photo_report_items/{itemId}": {
+      "schema": { "$ref": "#/entities/PhotoReportItem" },
+      "description": "Separate original photo, annotated JPG, and editable annotation JSON per photo in a report."
     }
   }
 }

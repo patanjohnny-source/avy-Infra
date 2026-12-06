@@ -37,6 +37,7 @@ import type {
   AttendanceRecord,
   AttendanceStatus,
   Employee,
+  PaymentDeletionRecordType,
   PaymentMode,
   WhatsappMessagePayload,
 } from '../types/avy';
@@ -72,16 +73,25 @@ import {
   ATTENDANCE_STATUS_LABELS,
   buildEmployeePayrollExpenseCsv,
   buildMonthlyAttendanceAndPayrollCsv,
+  buildPaymentDeletionAuditCsv,
   computeEmployeePayroll,
+  computeIndividualEmployeePaymentDetails,
   computeMonthlyAttendanceMatrix,
   computePayrollLedgerOverview,
+  computePayrollPeriodBreakdown,
+  computePayrollPeriodRange,
   formatAdvanceWhatsappMessage,
   formatAttendanceWhatsappMessage,
   formatINR,
   formatMonthlyAttendanceWhatsappMessage,
   formatPaymentSummaryWhatsappMessage,
   getAdvanceCategoryLabel,
+  listAvailablePayrollYears,
+  partitionEmployeeAdvancesByCadence,
+  shiftPayrollPeriodAnchor,
   type PayrollLedgerSortKey,
+  type PayrollPeriodGranularity,
+  type PayrollPeriodMode,
 } from '../utils/payroll';
 import { evaluateWeeklyFoodAdvance, formatElapsedDurationLabel } from '../utils/foodFollowUp';
 import {
@@ -103,6 +113,10 @@ import {
 } from './ImageProofLightboxModal';
 import { IndividualPaymentDetailsModal } from './IndividualPaymentDetailsModal';
 import { PaymentProofUploadBox, type PaymentProofState } from './PaymentProofUploadBox';
+import {
+  PayrollEntryDeleteConfirmModal,
+  type PendingPayrollDeleteTarget,
+} from './PayrollEntryDeleteConfirmModal';
 import { PrintPreviewOverlay } from './PrintPreviewOverlay';
 import { PrintableAttendanceCardSheet } from './PrintableAttendanceCardSheet';
 import { QuickScanAttendanceModal } from './QuickScanAttendanceModal';
@@ -116,7 +130,7 @@ type PayrollTab = 'attendance' | 'employee_card' | 'monthly' | 'advances' | 'pay
 
 interface AttendancePayrollViewProps {
   preselectedEmployeeCard?: { employeeId: string; nonce: number };
-  onOpenGiveAdvance: (employeeId?: string) => void;
+  onOpenGiveAdvance: (employeeId?: string, advanceType?: AdvanceType) => void;
   onTriggerWhatsapp: (payload: WhatsappMessagePayload) => void;
 }
 
@@ -146,6 +160,7 @@ export function AttendancePayrollView({
     attendance: rawAttendance,
     advances: rawAdvances,
     settlements,
+    paymentDeletionLogs = [],
     markAttendance,
     editLockedAttendance,
     punchAttendanceOut,
@@ -155,6 +170,7 @@ export function AttendancePayrollView({
     reviewWeeklyFoodApproval,
     completeAssignment,
     recordSettlement,
+    deleteSettlement,
     acknowledgeAdvance,
     updateAdvance,
     deleteAdvance,
@@ -231,6 +247,7 @@ export function AttendancePayrollView({
   const [cardSavedMsg, setCardSavedMsg] = useState<string>('');
   const [cardError, setCardError] = useState<string>('');
   const [cardSaving, setCardSaving] = useState(false);
+  const [cardBalanceScope, setCardBalanceScope] = useState<'month' | 'all'>('month');
 
   // Admin-only Edit Advance Modal state
   const [editingAdvance, setEditingAdvance] = useState<AdvanceEntry | null>(null);
@@ -268,8 +285,20 @@ export function AttendancePayrollView({
   const [historySearch, setHistorySearch] = useState('');
 
   // Period filter & unified Employee-Wise Advances + Expenses filters for Payroll
+  const [payrollPeriodMode, setPayrollPeriodMode] = useState<PayrollPeriodMode>('monthly');
+  const [payrollAnchorDate, setPayrollAnchorDate] = useState(today);
+  const [payrollMonth, setPayrollMonth] = useState(today.slice(0, 7));
+  const [payrollYear, setPayrollYear] = useState(today.slice(0, 4));
   const [periodStart, setPeriodStart] = useState('');
   const [periodEnd, setPeriodEnd] = useState('');
+  const [payrollSubView, setPayrollSubView] = useState<'ledger' | 'period_breakdown' | 'audit'>('ledger');
+  const [auditSearch, setAuditSearch] = useState('');
+  const [auditTypeFilter, setAuditTypeFilter] = useState<'all' | PaymentDeletionRecordType>('all');
+  const [breakdownGranularity, setBreakdownGranularity] =
+    useState<PayrollPeriodGranularity>('monthly');
+  const [expandedPeriodBuckets, setExpandedPeriodBuckets] = useState<Record<string, boolean>>({});
+  const [pendingPayrollDelete, setPendingPayrollDelete] =
+    useState<PendingPayrollDeleteTarget | null>(null);
   const [payrollSearch, setPayrollSearch] = useState('');
   const [payrollProjectFilter, setPayrollProjectFilter] = useState('all');
   const [payrollTowerFilter, setPayrollTowerFilter] = useState('all');
@@ -352,6 +381,36 @@ export function AttendancePayrollView({
         : undefined,
     [cardEmployee, attendance, today]
   );
+
+  const cardOverallDetails = useMemo(() => {
+    if (!cardEmployee) return null;
+    return computeIndividualEmployeePaymentDetails({
+      employee: cardEmployee,
+      attendance,
+      advances,
+      settlements,
+    });
+  }, [cardEmployee, attendance, advances, settlements]);
+
+  const cardMonthDetails = useMemo(() => {
+    if (!cardEmployee || !employeeCardData) return null;
+    const monthStart = `${cardMonth}-01`;
+    const monthEnd = `${cardMonth}-${String(employeeCardData.daysInMonth).padStart(2, '0')}`;
+    return computeIndividualEmployeePaymentDetails({
+      employee: cardEmployee,
+      attendance,
+      advances,
+      settlements,
+      dateRange: { start: monthStart, end: monthEnd },
+    });
+  }, [cardEmployee, employeeCardData, cardMonth, attendance, advances, settlements]);
+
+  const cardDayAdvances = useMemo(() => {
+    if (!cardEmployee) return [];
+    return advances
+      .filter((a) => a.employeeId === cardEmployee.id && a.date === cardSelectedDate)
+      .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+  }, [cardEmployee, advances, cardSelectedDate]);
 
   const openEditAttendanceModal = (emp: Employee, date: string, record: AttendanceRecord) => {
     setEditingAttModal({ employee: emp, date, record });
@@ -565,6 +624,33 @@ export function AttendancePayrollView({
     [advRefDate, advances, employees, advProjectFilter, advTowerFilter]
   );
 
+  const availablePayrollYears = useMemo(
+    () =>
+      listAvailablePayrollYears({
+        attendance,
+        advances,
+        settlements,
+        anchorYear: payrollYear,
+      }),
+    [attendance, advances, settlements, payrollYear]
+  );
+
+  const payrollPeriodRange = useMemo(
+    () =>
+      computePayrollPeriodRange({
+        mode: payrollPeriodMode,
+        anchorDate: payrollAnchorDate,
+        yearMonth: payrollMonth,
+        year: payrollYear,
+        customStart: periodStart,
+        customEnd: periodEnd,
+      }),
+    [payrollPeriodMode, payrollAnchorDate, payrollMonth, payrollYear, periodStart, periodEnd]
+  );
+
+  const effectivePeriodStart = payrollPeriodRange.start;
+  const effectivePeriodEnd = payrollPeriodRange.end;
+
   const payrollSummaries = useMemo(() => {
     return employees.map((emp) =>
       computeEmployeePayroll(
@@ -572,12 +658,12 @@ export function AttendancePayrollView({
         attendance,
         advances,
         settlements,
-        periodStart || periodEnd
-          ? { start: periodStart || undefined, end: periodEnd || undefined }
+        effectivePeriodStart || effectivePeriodEnd
+          ? { start: effectivePeriodStart, end: effectivePeriodEnd }
           : undefined
       )
     );
-  }, [employees, attendance, advances, settlements, periodStart, periodEnd]);
+  }, [employees, attendance, advances, settlements, effectivePeriodStart, effectivePeriodEnd]);
 
   const payrollTowersForFilter = useMemo(() => {
     if (payrollProjectFilter === 'all') return towers;
@@ -592,8 +678,8 @@ export function AttendancePayrollView({
         advances,
         settlements,
         dateRange:
-          periodStart || periodEnd
-            ? { start: periodStart || undefined, end: periodEnd || undefined }
+          effectivePeriodStart || effectivePeriodEnd
+            ? { start: effectivePeriodStart, end: effectivePeriodEnd }
             : undefined,
         projectId: payrollProjectFilter,
         towerId: payrollTowerFilter,
@@ -606,8 +692,8 @@ export function AttendancePayrollView({
       attendance,
       advances,
       settlements,
-      periodStart,
-      periodEnd,
+      effectivePeriodStart,
+      effectivePeriodEnd,
       payrollProjectFilter,
       payrollTowerFilter,
       payrollSearch,
@@ -615,6 +701,50 @@ export function AttendancePayrollView({
       payrollSortBy,
     ]
   );
+
+  const payrollPeriodBreakdown = useMemo(
+    () =>
+      computePayrollPeriodBreakdown({
+        employees,
+        attendance,
+        advances,
+        settlements,
+        granularity: breakdownGranularity,
+        dateRange:
+          payrollPeriodMode === 'yearly' && breakdownGranularity !== 'yearly'
+            ? { start: effectivePeriodStart, end: effectivePeriodEnd }
+            : payrollPeriodMode === 'custom' && (effectivePeriodStart || effectivePeriodEnd)
+              ? { start: effectivePeriodStart, end: effectivePeriodEnd }
+              : undefined,
+        projectId: payrollProjectFilter,
+        towerId: payrollTowerFilter,
+        search: payrollSearch,
+      }),
+    [
+      employees,
+      attendance,
+      advances,
+      settlements,
+      breakdownGranularity,
+      payrollPeriodMode,
+      effectivePeriodStart,
+      effectivePeriodEnd,
+      payrollProjectFilter,
+      payrollTowerFilter,
+      payrollSearch,
+    ]
+  );
+
+  const handleConfirmPayrollDelete = async (target: PendingPayrollDeleteTarget) => {
+    if (target.kind === 'advance') {
+      await deleteAdvance(target.id);
+    } else if (target.kind === 'settlement') {
+      await deleteSettlement(target.id);
+    } else if (target.kind === 'attendance' && target.date && target.employeeId) {
+      await deleteAttendanceRecord(target.date, target.employeeId);
+      setCardSavedMsg(`Removed attendance entry for ${target.date}`);
+    }
+  };
 
   const filteredHistory = useMemo(() => {
     return assignments
@@ -1023,8 +1153,8 @@ export function AttendancePayrollView({
     if (!settlingEmpId) return;
     await recordSettlement({
       employeeId: settlingEmpId,
-      periodStart: periodStart || '2026-01-01',
-      periodEnd: periodEnd || today,
+      periodStart: effectivePeriodStart || '2026-01-01',
+      periodEnd: effectivePeriodEnd || today,
       paymentMode: settleMode,
       paymentApp: settlePaymentApp.trim() || undefined,
       transactionId: settleTransactionId.trim() || undefined,
@@ -1631,6 +1761,29 @@ export function AttendancePayrollView({
                                   <Pencil className="w-3 h-3" aria-hidden="true" />
                                   <span>Edit</span>
                                 </button>
+                                {isAdmin && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setPendingPayrollDelete({
+                                        kind: 'attendance',
+                                        id: rec.id,
+                                        date: selectedDate,
+                                        employeeId: emp.id,
+                                        title: 'Delete Wrong Attendance Entry',
+                                        summary: `${emp.fullName} (${emp.empCode}) · ${ATTENDANCE_STATUS_LABELS[rec.status]} on ${selectedDate}`,
+                                        amountText: !hideSalary
+                                          ? formatINR((rec.dailyWageEarned || 0) + (rec.overtimePayEarned || 0))
+                                          : undefined,
+                                      })
+                                    }
+                                    aria-label={`Delete attendance for ${emp.fullName} on ${selectedDate}`}
+                                    title="Delete wrongly entered attendance"
+                                    className="p-1.5 text-slate-400 hover:text-red-700 rounded hover:bg-red-50"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                                  </button>
+                                )}
                               </div>
                             ) : (
                               <span className="text-[11px] font-medium text-emerald-700">Open to Mark</span>
@@ -1823,6 +1976,30 @@ export function AttendancePayrollView({
                           overtimeHours: employeeCardData.overtimeHours,
                           totalWagesEarnedText: formatINR(employeeCardData.totalWagesEarned),
                           monthAdvancesText: formatINR(employeeCardData.monthAdvancesTotal),
+                          estNetText: formatINR(
+                            Math.max(
+                              0,
+                              employeeCardData.totalWagesEarned - employeeCardData.monthAdvancesTotal
+                            )
+                          ),
+                          advanceBreakdownSummaryText: `Taken Breakdown — Daily Food: ${formatINR(
+                            employeeCardData.monthDailyFoodTotal
+                          )} | Weekly Food: ${formatINR(
+                            employeeCardData.monthWeeklyFoodTotal
+                          )} | Cash Adv: ${formatINR(
+                            employeeCardData.monthCashAdvanceTotal
+                          )}${
+                            employeeCardData.monthCustomAdvanceTotal > 0
+                              ? ` | Custom: ${formatINR(employeeCardData.monthCustomAdvanceTotal)}`
+                              : ''
+                          }`,
+                          monthAdvancesList: employeeCardData.monthAdvances.map((adv) => ({
+                            date: adv.date,
+                            category: getAdvanceCategoryLabel(adv),
+                            mode: adv.paymentMode.toUpperCase(),
+                            amountText: `-${formatINR(adv.amount)}`,
+                            notes: adv.notes || '',
+                          })),
                           hideSalaryRates: hideSalary,
                           days: employeeCardData.days.map((d) => ({
                             day: d.day,
@@ -1834,6 +2011,10 @@ export function AttendancePayrollView({
                               : siteStr,
                             otHours: d.overtimeHours,
                             earnedText: d.earned > 0 ? formatINR(d.earned) : '-',
+                            takenText:
+                              d.advancesTakenTotal > 0
+                                ? `-${formatINR(d.advancesTakenTotal)}`
+                                : '-',
                             notes: d.record?.notes || '',
                           })),
                         });
@@ -1890,9 +2071,9 @@ export function AttendancePayrollView({
                   </div>
 
                   <div
-                    className={`grid grid-cols-2 ${
-                      hideSalary ? 'sm:grid-cols-4' : 'sm:grid-cols-5'
-                    } gap-2.5 shrink-0`}
+                    className={`grid grid-cols-2 sm:grid-cols-3 ${
+                      hideSalary ? 'lg:grid-cols-5' : 'lg:grid-cols-7'
+                    } gap-2 shrink-0`}
                   >
                     <div className="px-3 py-2 bg-emerald-50/70 border border-emerald-200 rounded-md">
                       <div className="text-[11px] font-medium text-emerald-800">Present</div>
@@ -1919,10 +2100,24 @@ export function AttendancePayrollView({
                       </div>
                     </div>
                     {!hideSalary && (
-                      <div className="px-3 py-2 bg-slate-900 text-white rounded-md">
-                        <div className="text-[11px] text-slate-300">Month Wages</div>
-                        <div className="text-base font-mono font-bold tabular-nums">
+                      <div className="px-3 py-2 bg-white border border-slate-200 rounded-md">
+                        <div className="text-[11px] font-medium text-slate-600">Month Wages</div>
+                        <div className="text-base font-mono font-bold text-slate-900 tabular-nums">
                           {formatINR(employeeCardData.totalWagesEarned)}
+                        </div>
+                      </div>
+                    )}
+                    <div className="px-3 py-2 bg-red-50/80 border border-red-200 rounded-md">
+                      <div className="text-[11px] font-medium text-red-800">Taken (Month)</div>
+                      <div className="text-base font-mono font-bold text-red-700 tabular-nums">
+                        -{formatINR(employeeCardData.monthAdvancesTotal)}
+                      </div>
+                    </div>
+                    {!hideSalary && cardOverallDetails && (
+                      <div className="px-3 py-2 bg-slate-900 text-white rounded-md">
+                        <div className="text-[11px] text-slate-300">Overall Net</div>
+                        <div className="text-base font-mono font-bold text-emerald-300 tabular-nums">
+                          {formatINR(cardOverallDetails.summary.netPayable)}
                         </div>
                       </div>
                     )}
@@ -1930,413 +2125,1021 @@ export function AttendancePayrollView({
                 </div>
               </div>
 
-              {/* 2-Column Interactive Card Grid + Day Entry Form */}
-              <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
-                {/* Calendar Card Grid */}
-                <div className="xl:col-span-7 bg-white border border-slate-200 rounded-lg p-4 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
-                    <div>
-                      <h3 className="text-sm font-semibold text-slate-900">
-                        {employeeCardData.monthLabel} — Daily Attendance Card
-                      </h3>
-                      <p className="text-xs text-slate-500">
-                        Click any date to mark or update Present, Half-Day, Absent, OT hours, or Tower.
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2.5 text-[11px] font-mono text-slate-600">
-                      <span className="text-emerald-700 font-semibold">P=Present</span>
-                      <span className="text-amber-700 font-semibold">HD=Half</span>
-                      <span className="text-red-700 font-semibold">A=Absent</span>
-                    </div>
-                  </div>
-
-                  {/* Weekday Header */}
-                  <div className="grid grid-cols-7 gap-1.5 text-center text-[11px] font-semibold text-slate-500 pb-1">
-                    {['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((wd) => (
-                      <div key={wd} className={wd === 'Sun' ? 'text-amber-700' : ''}>
-                        {wd}
+              {/* Side-by-Side Workspace: Employee Attendance Card (Left) + Daily & Weekly Advances & Balances (Right) */}
+              <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1.08fr)_minmax(0,1fr)] gap-4 items-start">
+                {/* LEFT COLUMN: Daily Attendance Card (with Taken Amounts) + Day Attendance Entry */}
+                <div className="space-y-5 min-w-0">
+                  <div
+                    data-testid="employee-attendance-card-panel"
+                    className="bg-white border border-slate-200 rounded-lg p-4 space-y-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
+                      <div>
+                        <h3 className="text-sm font-semibold text-slate-900">
+                          {employeeCardData.monthLabel} — Daily Attendance Card
+                        </h3>
+                        <p className="text-xs text-slate-500">
+                          Click any date to mark attendance or inspect taken amounts on that date.
+                        </p>
                       </div>
-                    ))}
+                      <div className="flex flex-wrap items-center gap-2.5 text-[11px] font-mono text-slate-600">
+                        <span className="text-emerald-700 font-semibold">P=Present</span>
+                        <span className="text-amber-700 font-semibold">HD=Half</span>
+                        <span className="text-red-700 font-semibold">A=Absent</span>
+                        <span className="px-1.5 py-0.5 rounded bg-red-50 text-red-700 border border-red-200 font-semibold">
+                          -₹=Taken
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Weekday Header */}
+                    <div className="grid grid-cols-7 gap-1.5 text-center text-[11px] font-semibold text-slate-500 pb-1">
+                      {['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((wd) => (
+                        <div key={wd} className={wd === 'Sun' ? 'text-amber-700' : ''}>
+                          {wd}
+                        </div>
+                      ))}
+                    </div>
+
+                    {/* Day Tiles */}
+                    <div className="grid grid-cols-7 gap-1.5">
+                      {Array.from({ length: employeeCardData.mondayOffset }).map((_, i) => (
+                        <div key={`pad_${i}`} className="min-h-[88px] rounded-md bg-slate-50/40" aria-hidden="true" />
+                      ))}
+                      {employeeCardData.days.map((cell) => {
+                        const isSelected = cell.date === cardSelectedDate;
+                        const statusBg =
+                          cell.status === 'present'
+                            ? 'bg-emerald-50/80 border-emerald-300 text-emerald-900'
+                            : cell.status === 'half_day'
+                              ? 'bg-amber-50/80 border-amber-300 text-amber-900'
+                              : cell.status === 'absent'
+                                ? 'bg-red-50/80 border-red-300 text-red-900'
+                                : cell.advancesTakenTotal > 0
+                                  ? 'bg-red-50/35 border-red-200 text-slate-800 hover:bg-red-50/60'
+                                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50';
+                        const shortTag =
+                          cell.status === 'present'
+                            ? 'P'
+                            : cell.status === 'half_day'
+                              ? 'HD'
+                              : cell.status === 'absent'
+                                ? 'A'
+                                : '—';
+                        const takenTooltip =
+                          cell.advanceEntries.length > 0
+                            ? `Taken on ${cell.date}: ${cell.advanceEntries
+                                .map((a) => `${getAdvanceCategoryLabel(a)} ${formatINR(a.amount)}`)
+                                .join(', ')}`
+                            : undefined;
+
+                        return (
+                          <button
+                            key={cell.date}
+                            type="button"
+                            onClick={() => {
+                              setCardSelectedDate(cell.date);
+                              setCardSavedMsg('');
+                            }}
+                            title={takenTooltip}
+                            aria-label={`Select ${cell.date} (${cell.status || 'unmarked'}${
+                              cell.advancesTakenTotal > 0
+                                ? `, taken ${formatINR(cell.advancesTakenTotal)}`
+                                : ''
+                            })`}
+                            className={`min-h-[88px] p-1.5 rounded-md border text-left flex flex-col justify-between transition-all ${statusBg} ${
+                              isSelected ? 'ring-2 ring-orange-700 ring-offset-1' : ''
+                            }`}
+                          >
+                            <div className="flex items-center justify-between w-full">
+                              <span className="font-mono text-xs font-bold tabular-nums">{cell.day}</span>
+                              <span
+                                className={`font-mono text-[10px] font-bold px-1 rounded ${
+                                  cell.status === 'present'
+                                    ? 'bg-emerald-700 text-white'
+                                    : cell.status === 'half_day'
+                                      ? 'bg-amber-600 text-white'
+                                      : cell.status === 'absent'
+                                        ? 'bg-red-700 text-white'
+                                        : 'text-slate-400'
+                                }`}
+                              >
+                                {shortTag}
+                              </span>
+                            </div>
+                            <div className="space-y-0.5 w-full overflow-hidden">
+                              {(cell.record?.inTime || cell.record?.outTime) && (
+                                <div className="text-[9.5px] font-mono text-slate-600 truncate">
+                                  {cell.record.inTime || '--:--'}→{cell.record.outTime || '--:--'}
+                                </div>
+                              )}
+                              {cell.overtimeHours > 0 && (
+                                <div className="text-[10px] font-mono text-orange-800 font-semibold truncate">
+                                  +{cell.overtimeHours}h OT
+                                </div>
+                              )}
+                              <div className="text-[10px] font-mono tabular-nums truncate opacity-90">
+                                {!hideSalary && cell.earned > 0
+                                  ? `+${formatINR(cell.earned)}`
+                                  : cell.isSunday
+                                    ? 'Sun'
+                                    : cell.towerName || ''}
+                              </div>
+                              {cell.advancesTakenTotal > 0 && (
+                                <div
+                                  data-testid={`card-day-taken-${cell.date}`}
+                                  className="px-1 py-0.5 rounded bg-red-100/90 border border-red-200 text-[10px] font-mono font-bold text-red-800 tabular-nums leading-tight truncate"
+                                >
+                                  -{formatINR(cell.advancesTakenTotal)}
+                                </div>
+                              )}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {/* Attendance Card Footer: Total Taken Amount Breakdown */}
+                    <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-600">
+                        <span>
+                          Total Taken ({employeeCardData.monthLabel}):{' '}
+                          <strong className="font-mono text-red-700">
+                            -{formatINR(employeeCardData.monthAdvancesTotal)}
+                          </strong>
+                        </span>
+                        <span className="font-mono text-[11px] text-slate-500">
+                          Food {formatINR(employeeCardData.monthDailyFoodTotal + employeeCardData.monthWeeklyFoodTotal)} · Cash{' '}
+                          {formatINR(employeeCardData.monthCashAdvanceTotal)}
+                          {employeeCardData.monthCustomAdvanceTotal > 0
+                            ? ` · Custom ${formatINR(employeeCardData.monthCustomAdvanceTotal)}`
+                            : ''}
+                        </span>
+                      </div>
+                      {!hideSalary && (
+                        <div className="font-mono text-xs text-slate-700">
+                          Month Net Est.:{' '}
+                          <strong className="text-emerald-800">
+                            {formatINR(
+                              employeeCardData.totalWagesEarned - employeeCardData.monthAdvancesTotal
+                            )}
+                          </strong>
+                        </div>
+                      )}
+                    </div>
                   </div>
 
-                  {/* Day Tiles */}
-                  <div className="grid grid-cols-7 gap-1.5">
-                    {Array.from({ length: employeeCardData.mondayOffset }).map((_, i) => (
-                      <div key={`pad_${i}`} className="min-h-[84px] rounded-md bg-slate-50/40" aria-hidden="true" />
-                    ))}
-                    {employeeCardData.days.map((cell) => {
-                      const isSelected = cell.date === cardSelectedDate;
-                      const statusBg =
-                        cell.status === 'present'
-                          ? 'bg-emerald-50/80 border-emerald-300 text-emerald-900'
-                          : cell.status === 'half_day'
-                            ? 'bg-amber-50/80 border-amber-300 text-amber-900'
-                            : cell.status === 'absent'
-                              ? 'bg-red-50/80 border-red-300 text-red-900'
-                              : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50';
-                      const shortTag =
-                        cell.status === 'present'
-                          ? 'P'
-                          : cell.status === 'half_day'
-                            ? 'HD'
-                            : cell.status === 'absent'
-                              ? 'A'
-                              : '—';
+                  {/* Day Attendance Entry & Day Taken Snapshot */}
+                  <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
+                      <div>
+                        <div className="text-xs font-mono text-orange-700 font-semibold">
+                          DAY ATTENDANCE ENTRY
+                        </div>
+                        <h3 className="text-base font-semibold text-slate-900 font-mono">
+                          {cardSelectedDate}
+                        </h3>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-medium text-slate-600">
+                          {cardDayRecord ? `Current: ${ATTENDANCE_STATUS_LABELS[cardDayRecord.status]}` : 'Not Marked'}
+                        </span>
+                        {cardDayRecord && isAdmin && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPendingPayrollDelete({
+                                kind: 'attendance',
+                                id: cardDayRecord.id,
+                                date: cardSelectedDate,
+                                employeeId: cardEmployee.id,
+                                title: 'Delete Wrong Attendance Entry',
+                                summary: `${cardEmployee.fullName} (${cardEmployee.empCode}) · ${
+                                  ATTENDANCE_STATUS_LABELS[cardDayRecord.status]
+                                } on ${cardSelectedDate}`,
+                                amountText: !hideSalary
+                                  ? formatINR(
+                                      (cardDayRecord.dailyWageEarned || 0) +
+                                        (cardDayRecord.overtimePayEarned || 0)
+                                    )
+                                  : undefined,
+                              })
+                            }
+                            aria-label={`Delete attendance entry on ${cardSelectedDate}`}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-red-700 bg-red-50 border border-red-200 rounded hover:bg-red-100"
+                          >
+                            <Trash2 className="w-3 h-3" aria-hidden="true" />
+                            <span>Delete Entry</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
 
-                      return (
-                        <button
-                          key={cell.date}
-                          type="button"
-                          onClick={() => {
-                            setCardSelectedDate(cell.date);
-                            setCardSavedMsg('');
-                          }}
-                          aria-label={`Select ${cell.date} (${cell.status || 'unmarked'})`}
-                          className={`min-h-[84px] p-1.5 rounded-md border text-left flex flex-col justify-between transition-all ${statusBg} ${
-                            isSelected ? 'ring-2 ring-orange-700 ring-offset-1' : ''
-                          }`}
-                        >
-                          <div className="flex items-center justify-between w-full">
-                            <span className="font-mono text-xs font-bold tabular-nums">{cell.day}</span>
-                            <span
-                              className={`font-mono text-[10px] font-bold px-1 rounded ${
-                                cell.status === 'present'
-                                  ? 'bg-emerald-700 text-white'
-                                  : cell.status === 'half_day'
-                                    ? 'bg-amber-600 text-white'
-                                    : cell.status === 'absent'
-                                      ? 'bg-red-700 text-white'
-                                      : 'text-slate-400'
-                              }`}
+                    {cardDayAdvances.length > 0 && (
+                      <div className="p-3 bg-red-50/70 border border-red-200 rounded-md space-y-1.5">
+                        <div className="flex items-center justify-between text-xs font-semibold text-red-900">
+                          <span>Amounts Taken on {cardSelectedDate}</span>
+                          <span className="font-mono">
+                            -{formatINR(cardDayAdvances.reduce((s, a) => s + a.amount, 0))}
+                          </span>
+                        </div>
+                        <div className="space-y-1 text-[11px]">
+                          {cardDayAdvances.map((adv) => (
+                            <div
+                              key={adv.id}
+                              className="flex items-center justify-between gap-2 text-red-800"
                             >
-                              {shortTag}
-                            </span>
+                              <span className="truncate">
+                                {getAdvanceCategoryLabel(adv)} ({adv.paymentMode.toUpperCase()}
+                                {adv.notes ? ` · ${adv.notes}` : ''})
+                              </span>
+                              <div className="inline-flex items-center gap-1.5 shrink-0">
+                                <span className="font-mono font-bold">
+                                  -{formatINR(adv.amount)}
+                                </span>
+                                {isAdmin && !hideSalary && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setPendingPayrollDelete({
+                                        kind: 'advance',
+                                        id: adv.id,
+                                        title: 'Delete Wrong Advance Entry',
+                                        summary: `${cardEmployee.fullName} (${cardEmployee.empCode}) · ${getAdvanceCategoryLabel(adv)} on ${adv.date}`,
+                                        amountText: `-${formatINR(adv.amount)} (${adv.paymentMode.toUpperCase()})`,
+                                      })
+                                    }
+                                    aria-label={`Delete ${getAdvanceCategoryLabel(adv)} on ${adv.date}`}
+                                    className="p-0.5 text-red-600 hover:text-red-900 rounded hover:bg-red-100"
+                                  >
+                                    <Trash2 className="w-3 h-3" aria-hidden="true" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {cardSavedMsg && (
+                      <div className="p-2.5 text-xs font-medium text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-md">
+                        {cardSavedMsg}
+                      </div>
+                    )}
+
+                    {cardError && (
+                      <div className="p-2.5 text-xs font-medium text-red-800 bg-red-50 border border-red-200 rounded-md">
+                        {cardError}
+                      </div>
+                    )}
+
+                    {cardDayRecord && isSupervisor && (
+                      <div className="p-3 bg-amber-50 border border-amber-200 rounded-md space-y-2">
+                        <div className="flex items-start gap-2 text-xs text-amber-900">
+                          <Lock className="w-3.5 h-3.5 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+                          <div>
+                            <strong>Attendance Locked for {cardSelectedDate}.</strong> Once marked, direct inline updates are disabled. Use the Edit Attendance modal to make corrections.
                           </div>
-                          <div className="space-y-0.5 w-full overflow-hidden">
-                            {(cell.record?.inTime || cell.record?.outTime) && (
-                              <div className="text-[9.5px] font-mono text-slate-600 truncate">
-                                {cell.record.inTime || '--:--'}→{cell.record.outTime || '--:--'}
-                              </div>
-                            )}
-                            {cell.overtimeHours > 0 && (
-                              <div className="text-[10px] font-mono text-orange-800 font-semibold truncate">
-                                +{cell.overtimeHours}h OT
-                              </div>
-                            )}
-                            <div className="text-[10px] font-mono tabular-nums truncate opacity-85">
-                              {!hideSalary && cell.earned > 0
-                                ? formatINR(cell.earned)
-                                : cell.isSunday
-                                  ? 'Sun'
-                                  : cell.towerName || ''}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => openEditAttendanceModal(cardEmployee, cardSelectedDate, cardDayRecord)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-900 bg-white border border-amber-300 rounded hover:bg-amber-100"
+                        >
+                          <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Edit Locked Attendance</span>
+                        </button>
+                      </div>
+                    )}
+
+                    {(() => {
+                      const cardLocked = Boolean(cardDayRecord) && isSupervisor;
+                      return (
+                        <form
+                          onSubmit={async (e) => {
+                            e.preventDefault();
+                            setCardSaving(true);
+                            setCardSavedMsg('');
+                            setCardError('');
+                            try {
+                              await markAttendance({
+                                date: cardSelectedDate,
+                                employeeId: cardEmployee.id,
+                                projectId: cardProjectId,
+                                towerId: cardTowerId || undefined,
+                                status: cardStatus,
+                                inTime: cardStatus === 'absent' ? '' : normalizeHHMM(cardInTime),
+                                outTime: cardStatus === 'absent' ? '' : normalizeHHMM(cardOutTime),
+                                overtimeHours: cardStatus === 'absent' ? 0 : Number(cardOtHours) || 0,
+                                notes: cardNotes,
+                              });
+                              setCardSavedMsg(
+                                `Saved ${ATTENDANCE_STATUS_LABELS[cardStatus]} for ${cardEmployee.fullName} on ${cardSelectedDate}`
+                              );
+                            } catch (err) {
+                              setCardError(
+                                err instanceof Error ? err.message : 'Unable to save attendance.'
+                              );
+                            } finally {
+                              setCardSaving(false);
+                            }
+                          }}
+                          className="space-y-3.5"
+                        >
+                          <div>
+                            <span className="block text-xs font-medium text-slate-700 mb-1.5">
+                              Attendance Status
+                            </span>
+                            <div className="grid grid-cols-3 gap-2">
+                              {(
+                                [
+                                  { id: 'present', label: 'Present', cls: 'bg-emerald-700 text-white border-emerald-700' },
+                                  { id: 'half_day', label: 'Half Day', cls: 'bg-amber-600 text-white border-amber-600' },
+                                  { id: 'absent', label: 'Absent', cls: 'bg-red-700 text-white border-red-700' },
+                                ] as const
+                              ).map((opt) => (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  disabled={cardLocked}
+                                  onClick={() => setCardStatus(opt.id)}
+                                  className={`py-2 text-xs font-semibold rounded-md border transition-colors disabled:opacity-60 ${
+                                    cardStatus === opt.id
+                                      ? opt.cls
+                                      : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                                  }`}
+                                >
+                                  {opt.label}
+                                </button>
+                              ))}
                             </div>
                           </div>
-                        </button>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div>
+                              <label htmlFor="card-proj" className="block text-xs font-medium text-slate-700 mb-1">
+                                Project Site Worked
+                              </label>
+                              <select
+                                id="card-proj"
+                                disabled={cardLocked}
+                                value={cardProjectId}
+                                onChange={(e) => {
+                                  const nextP = e.target.value;
+                                  setCardProjectId(nextP);
+                                  const firstT = towers.find((t) => t.projectId === nextP);
+                                  setCardTowerId(firstT?.id || '');
+                                }}
+                                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-md disabled:bg-slate-100"
+                              >
+                                <option value="">Select Project</option>
+                                {projects.map((p) => (
+                                  <option key={p.id} value={p.id}>
+                                    {p.name}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+
+                            <div>
+                              <label htmlFor="card-twr" className="block text-xs font-medium text-slate-700 mb-1">
+                                Tower / Block Worked
+                              </label>
+                              <select
+                                id="card-twr"
+                                disabled={cardLocked}
+                                value={cardTowerId}
+                                onChange={(e) => setCardTowerId(e.target.value)}
+                                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-md disabled:bg-slate-100"
+                              >
+                                {!isSupervisor && <option value="">Any / General Site</option>}
+                                {towers
+                                  .filter((t) => !cardProjectId || t.projectId === cardProjectId)
+                                  .map((t) => (
+                                    <option key={t.id} value={t.id}>
+                                      {t.name}
+                                    </option>
+                                  ))}
+                              </select>
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div>
+                              <label htmlFor="card-in-time" className="block text-xs font-medium text-slate-700 mb-1">
+                                In Time (Check-In)
+                              </label>
+                              <input
+                                id="card-in-time"
+                                type="time"
+                                disabled={cardLocked || cardStatus === 'absent'}
+                                value={cardStatus === 'absent' ? '' : cardInTime}
+                                onChange={(e) => setCardInTime(e.target.value)}
+                                className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-md disabled:bg-slate-100"
+                              />
+                            </div>
+                            <div>
+                              <div className="flex items-center justify-between mb-1">
+                                <label htmlFor="card-out-time" className="block text-xs font-medium text-slate-700">
+                                  Out Time (Check-Out)
+                                </label>
+                                {cardDayRecord && cardDayRecord.status !== 'absent' && !cardDayRecord.outTime && (
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      const outNow = getCurrentHHMM();
+                                      await punchAttendanceOut({
+                                        attendanceId: cardDayRecord.id,
+                                        employeeId: cardEmployee.id,
+                                        date: cardSelectedDate,
+                                        outTime: outNow,
+                                      });
+                                      setCardOutTime(outNow);
+                                      setCardSavedMsg(`Checked out on ${cardSelectedDate} at ${outNow}`);
+                                    }}
+                                    className="text-[10.5px] font-semibold text-amber-800 hover:underline"
+                                  >
+                                    Punch Out Now
+                                  </button>
+                                )}
+                              </div>
+                              <input
+                                id="card-out-time"
+                                type="time"
+                                disabled={cardLocked || cardStatus === 'absent'}
+                                value={cardStatus === 'absent' ? '' : cardOutTime}
+                                onChange={(e) => setCardOutTime(e.target.value)}
+                                className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-md disabled:bg-slate-100"
+                              />
+                            </div>
+                          </div>
+
+                          {(() => {
+                            const dur = computeWorkedHoursFromInOut(cardInTime, cardOutTime);
+                            if (!dur.valid || cardStatus === 'absent') return null;
+                            return (
+                              <div className="flex items-center gap-1.5 text-[11px] font-mono text-slate-600 bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5">
+                                <Clock className="w-3.5 h-3.5 text-orange-700" aria-hidden="true" />
+                                <span>
+                                  Shift duration: <strong>{dur.totalHours}h</strong>
+                                  {dur.overtimeHoursEstimate > 0 ? ` (Est. +${dur.overtimeHoursEstimate}h OT over 9h)` : ''}
+                                </span>
+                              </div>
+                            );
+                          })()}
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div>
+                              <label htmlFor="card-ot" className="block text-xs font-medium text-slate-700 mb-1">
+                                Overtime Hours (OT)
+                              </label>
+                              <input
+                                id="card-ot"
+                                type="number"
+                                min="0"
+                                max="16"
+                                step="0.5"
+                                disabled={cardLocked || cardStatus === 'absent'}
+                                value={cardStatus === 'absent' ? '0' : cardOtHours}
+                                onChange={(e) => setCardOtHours(e.target.value)}
+                                className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-md disabled:bg-slate-100"
+                              />
+                            </div>
+                            <div>
+                              <label htmlFor="card-date-input" className="block text-xs font-medium text-slate-700 mb-1">
+                                Selected Date
+                              </label>
+                              <input
+                                id="card-date-input"
+                                type="date"
+                                value={cardSelectedDate}
+                                onChange={(e) => {
+                                  const d = e.target.value;
+                                  setCardSelectedDate(d);
+                                  if (d.length >= 7) setCardMonth(d.slice(0, 7));
+                                }}
+                                className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-md"
+                              />
+                            </div>
+                          </div>
+
+                          <div>
+                            <label htmlFor="card-notes" className="block text-xs font-medium text-slate-700 mb-1">
+                              Work / Shift Note (Optional)
+                            </label>
+                            <input
+                              id="card-notes"
+                              type="text"
+                              disabled={cardLocked}
+                              value={cardNotes}
+                              onChange={(e) => setCardNotes(e.target.value)}
+                              placeholder="e.g. Night flooring shift in Flat 301"
+                              className="w-full px-3 py-2 text-xs border border-slate-300 rounded-md disabled:bg-slate-100"
+                            />
+                          </div>
+
+                          <button
+                            type="submit"
+                            disabled={cardSaving || cardLocked}
+                            className="w-full py-2.5 text-sm font-semibold text-white bg-orange-700 rounded-md hover:bg-orange-800 disabled:opacity-50"
+                          >
+                            {cardLocked ? 'Attendance Locked (Use Edit Above)' : cardSaving ? 'Saving...' : 'Save Day Attendance'}
+                          </button>
+                        </form>
                       );
-                    })}
+                    })()}
                   </div>
                 </div>
 
-                {/* Day Entry Form & Quick Actions */}
-                <div className="xl:col-span-5 bg-white border border-slate-200 rounded-lg p-5 space-y-4">
-                  <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-                    <div>
-                      <div className="text-xs font-mono text-orange-700 font-semibold">
-                        DAY ATTENDANCE ENTRY
-                      </div>
-                      <h3 className="text-base font-semibold text-slate-900 font-mono">
-                        {cardSelectedDate}
-                      </h3>
-                    </div>
-                    <span className="text-xs font-medium text-slate-600">
-                      {cardDayRecord ? `Current: ${ATTENDANCE_STATUS_LABELS[cardDayRecord.status]}` : 'Not Marked'}
-                    </span>
-                  </div>
+                {/* RIGHT COLUMN: Employee Advances & Balances with Side-by-Side Daily & Weekly Advances */}
+                {cardOverallDetails && cardMonthDetails && (() => {
+                  const activeDetails =
+                    cardBalanceScope === 'month' ? cardMonthDetails : cardOverallDetails;
+                  const sum = activeDetails.summary;
+                  const overallSum = cardOverallDetails.summary;
+                  const scopeLabel =
+                    cardBalanceScope === 'month' ? employeeCardData.monthLabel : 'All-Time Overall';
+                  const {
+                    dailyAdvances,
+                    dailyTotal,
+                    weeklyAdvances,
+                    weeklyTotal,
+                    otherAdvances,
+                    otherTotal,
+                  } = partitionEmployeeAdvancesByCadence(activeDetails.advanceEntries);
 
-                  {cardSavedMsg && (
-                    <div className="p-2.5 text-xs font-medium text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-md">
-                      {cardSavedMsg}
-                    </div>
-                  )}
-
-                  {cardError && (
-                    <div className="p-2.5 text-xs font-medium text-red-800 bg-red-50 border border-red-200 rounded-md">
-                      {cardError}
-                    </div>
-                  )}
-
-                  {cardDayRecord && isSupervisor && (
-                    <div className="p-3 bg-amber-50 border border-amber-200 rounded-md space-y-2">
-                      <div className="flex items-start gap-2 text-xs text-amber-900">
-                        <Lock className="w-3.5 h-3.5 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
-                        <div>
-                          <strong>Attendance Locked for {cardSelectedDate}.</strong> Once marked, direct inline updates are disabled. Use the Edit Attendance modal to make corrections.
+                  const renderAdvanceEntryRow = (
+                    adv: (typeof activeDetails.advanceEntries)[number]
+                  ) => (
+                    <div
+                      key={adv.id}
+                      className={`px-2.5 py-2 flex items-start justify-between gap-2 text-xs hover:bg-slate-50/70 ${
+                        adv.date === cardSelectedDate ? 'bg-orange-50/70' : 'bg-white'
+                      }`}
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCardSelectedDate(adv.date);
+                              if (adv.date.length >= 7) {
+                                setCardMonth(adv.date.slice(0, 7));
+                              }
+                            }}
+                            className="font-mono text-[11px] font-semibold text-orange-800 hover:underline"
+                          >
+                            {adv.date}
+                          </button>
+                          <span className="text-[10px] font-mono uppercase text-slate-500">
+                            {adv.paymentMode}
+                            {adv.paymentApp ? ` · ${adv.paymentApp}` : ''}
+                          </span>
+                        </div>
+                        {adv.notes && (
+                          <div className="text-[11px] text-slate-600 truncate" title={adv.notes}>
+                            {adv.notes}
+                          </div>
+                        )}
+                        <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                          <span
+                            className={
+                              adv.acknowledged
+                                ? 'text-emerald-700 font-medium'
+                                : 'text-amber-700 font-medium'
+                            }
+                          >
+                            {adv.acknowledged ? 'Acknowledged' : 'Pending Ack'}
+                          </span>
+                          {adv.transactionId && (
+                            <span className="font-mono text-slate-500 truncate">
+                              UTR: {adv.transactionId}
+                            </span>
+                          )}
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => openEditAttendanceModal(cardEmployee, cardSelectedDate, cardDayRecord)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-900 bg-white border border-amber-300 rounded hover:bg-amber-100"
-                      >
-                        <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
-                        <span>Edit Locked Attendance</span>
-                      </button>
-                    </div>
-                  )}
 
-                  {(() => {
-                    const cardLocked = Boolean(cardDayRecord) && isSupervisor;
-                    return (
-                      <form
-                        onSubmit={async (e) => {
-                          e.preventDefault();
-                          setCardSaving(true);
-                          setCardSavedMsg('');
-                          setCardError('');
-                          try {
-                            await markAttendance({
-                              date: cardSelectedDate,
-                              employeeId: cardEmployee.id,
-                              projectId: cardProjectId,
-                              towerId: cardTowerId || undefined,
-                              status: cardStatus,
-                              inTime: cardStatus === 'absent' ? '' : normalizeHHMM(cardInTime),
-                              outTime: cardStatus === 'absent' ? '' : normalizeHHMM(cardOutTime),
-                              overtimeHours: cardStatus === 'absent' ? 0 : Number(cardOtHours) || 0,
-                              notes: cardNotes,
-                            });
-                            setCardSavedMsg(
-                              `Saved ${ATTENDANCE_STATUS_LABELS[cardStatus]} for ${cardEmployee.fullName} on ${cardSelectedDate}`
-                            );
-                          } catch (err) {
-                            setCardError(
-                              err instanceof Error ? err.message : 'Unable to save attendance.'
-                            );
-                          } finally {
-                            setCardSaving(false);
-                          }
-                        }}
-                        className="space-y-3.5"
-                      >
-                        <div>
-                          <span className="block text-xs font-medium text-slate-700 mb-1.5">
-                            Attendance Status
+                      <div className="text-right shrink-0 space-y-1">
+                        <div className="font-mono font-bold text-red-700 tabular-nums">
+                          -{formatINR(adv.amount)}
+                        </div>
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onTriggerWhatsapp({
+                                title: 'Send Advance Receipt (WhatsApp / Email)',
+                                recipientName: `${cardEmployee.fullName} (${cardEmployee.empCode})`,
+                                recipientPhone: cardEmployee.phone,
+                                recipientEmail: cardEmployee.email || '',
+                                emailSubject: `${companyName} Advance Receipt — ${adv.date}`,
+                                message: formatAdvanceWhatsappMessage(
+                                  adv,
+                                  overallSum.netPayable,
+                                  companyName,
+                                  { hideNetBalance: hideSalary }
+                                ),
+                                advanceId: adv.id,
+                              })
+                            }
+                            aria-label={`Send receipt for ${adv.date} advance`}
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 rounded hover:bg-emerald-100"
+                          >
+                            <MessageSquare className="w-2.5 h-2.5" aria-hidden="true" />
+                            <span>Receipt</span>
+                          </button>
+                          {isAdmin && !hideSalary && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPendingPayrollDelete({
+                                  kind: 'advance',
+                                  id: adv.id,
+                                  title: 'Delete Wrong Advance Entry',
+                                  summary: `${cardEmployee.fullName} (${cardEmployee.empCode}) · ${adv.categoryLabel} on ${adv.date}`,
+                                  amountText: `-${formatINR(adv.amount)} (${adv.paymentMode.toUpperCase()})`,
+                                })
+                              }
+                              aria-label={`Delete advance on ${adv.date}`}
+                              title="Delete wrongly entered advance"
+                              className="p-1 text-slate-400 hover:text-red-700 rounded hover:bg-red-50"
+                            >
+                              <Trash2 className="w-3 h-3" aria-hidden="true" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+
+                  return (
+                    <aside
+                      data-testid="employee-advances-balances-panel"
+                      className="min-w-0 bg-white border border-slate-200 rounded-lg p-4 space-y-4"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2 pb-3 border-b border-slate-100">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <Wallet className="w-4 h-4 text-orange-700 shrink-0" aria-hidden="true" />
+                            <h3 className="text-base font-semibold text-slate-900">
+                              Employee Advances &amp; Balances
+                            </h3>
+                          </div>
+                          <p className="text-xs text-slate-500 mt-0.5 truncate">
+                            {cardEmployee.fullName} ({cardEmployee.empCode}) · {scopeLabel}
+                          </p>
+                        </div>
+
+                        <div className="inline-flex items-center gap-1 p-0.5 bg-slate-100 border border-slate-200 rounded-md shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setCardBalanceScope('month')}
+                            aria-pressed={cardBalanceScope === 'month'}
+                            className={`px-2.5 py-1 text-[11px] font-semibold rounded ${
+                              cardBalanceScope === 'month'
+                                ? 'bg-slate-900 text-white'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            Card Month
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setCardBalanceScope('all')}
+                            aria-pressed={cardBalanceScope === 'all'}
+                            className={`px-2.5 py-1 text-[11px] font-semibold rounded ${
+                              cardBalanceScope === 'all'
+                                ? 'bg-slate-900 text-white'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            All-Time
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Balance & Taken KPI Strip */}
+                      {hideSalary ? (
+                        <div className="grid grid-cols-3 gap-2">
+                          <div className="p-2.5 bg-orange-50/70 border border-orange-200 rounded-md">
+                            <div className="text-[10.5px] font-medium text-orange-900">Daily Adv</div>
+                            <div className="mt-0.5 text-sm font-mono font-bold text-red-700 tabular-nums">
+                              -{formatINR(dailyTotal)}
+                            </div>
+                            <div className="text-[10px] font-mono text-slate-600">
+                              {dailyAdvances.length} entr{dailyAdvances.length === 1 ? 'y' : 'ies'}
+                            </div>
+                          </div>
+                          <div className="p-2.5 bg-amber-50/70 border border-amber-200 rounded-md">
+                            <div className="text-[10.5px] font-medium text-amber-900">Weekly Adv</div>
+                            <div className="mt-0.5 text-sm font-mono font-bold text-red-700 tabular-nums">
+                              -{formatINR(weeklyTotal)}
+                            </div>
+                            <div className="text-[10px] font-mono text-slate-600">
+                              {weeklyAdvances.length} entr{weeklyAdvances.length === 1 ? 'y' : 'ies'}
+                            </div>
+                          </div>
+                          <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-md">
+                            <div className="text-[10.5px] font-medium text-slate-600">All-Time Adv</div>
+                            <div className="mt-0.5 text-sm font-mono font-bold text-slate-900 tabular-nums">
+                              -{formatINR(overallSum.totalAdvances)}
+                            </div>
+                            <div className="text-[10px] font-mono text-slate-500">
+                              {overallSum.advanceCount} total
+                            </div>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-3 gap-2">
+                          <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-md">
+                            <div className="text-[10.5px] font-medium text-slate-600">Wages + OT</div>
+                            <div className="mt-0.5 text-sm font-mono font-bold text-slate-900 tabular-nums">
+                              {formatINR(sum.totalEarned)}
+                            </div>
+                            <div className="text-[10px] font-mono text-slate-500">
+                              {sum.effectiveDaysWorked}d · {sum.overtimeHours}h
+                            </div>
+                          </div>
+                          <div className="p-2.5 bg-red-50/70 border border-red-200 rounded-md">
+                            <div className="text-[10.5px] font-medium text-red-800">Taken (Adv)</div>
+                            <div className="mt-0.5 text-sm font-mono font-bold text-red-700 tabular-nums">
+                              -{formatINR(sum.totalAdvances)}
+                            </div>
+                            <div className="text-[10px] font-mono text-red-700/80">
+                              D:{formatINR(dailyTotal)} · W:{formatINR(weeklyTotal)}
+                            </div>
+                          </div>
+                          <div className="p-2.5 bg-slate-900 text-white rounded-md">
+                            <div className="text-[10.5px] text-slate-300">
+                              {cardBalanceScope === 'month' ? 'Month Balance' : 'Net Balance'}
+                            </div>
+                            <div className="mt-0.5 text-sm font-mono font-bold text-emerald-300 tabular-nums">
+                              {formatINR(sum.netPayable)}
+                            </div>
+                            <div className="text-[10px] font-mono text-slate-300 truncate">
+                              All-Time: {formatINR(overallSum.netPayable)}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Itemized Advance & Balance Sheet */}
+                      <div className="space-y-1 text-xs bg-slate-50/70 border border-slate-200 rounded-md p-3">
+                        {!hideSalary && (
+                          <>
+                            <div className="flex justify-between py-1 border-b border-slate-200/70">
+                              <span className="text-slate-600">
+                                Basic Wages ({sum.effectiveDaysWorked}d) + OT ({sum.overtimeHours}h)
+                              </span>
+                              <span className="font-mono font-medium text-slate-900 tabular-nums">
+                                {formatINR(sum.totalEarned)}
+                              </span>
+                            </div>
+                          </>
+                        )}
+                        <div className="flex justify-between py-1 border-b border-slate-200/70">
+                          <span className="text-slate-600">Less: Daily Advances ({dailyAdvances.length})</span>
+                          <span className="font-mono font-medium text-red-700 tabular-nums">
+                            -{formatINR(sum.dailyFoodAdvance)}
                           </span>
-                          <div className="grid grid-cols-3 gap-2">
-                            {(
-                              [
-                                { id: 'present', label: 'Present', cls: 'bg-emerald-700 text-white border-emerald-700' },
-                                { id: 'half_day', label: 'Half Day', cls: 'bg-amber-600 text-white border-amber-600' },
-                                { id: 'absent', label: 'Absent', cls: 'bg-red-700 text-white border-red-700' },
-                              ] as const
-                            ).map((opt) => (
+                        </div>
+                        <div className="flex justify-between py-1 border-b border-slate-200/70">
+                          <span className="text-slate-600">Less: Weekly Advances ({weeklyAdvances.length})</span>
+                          <span className="font-mono font-medium text-red-700 tabular-nums">
+                            -{formatINR(sum.weeklyFoodAdvance)}
+                          </span>
+                        </div>
+                        {(sum.cashAdvance > 0 || sum.customAdvance > 0) && (
+                          <div className="flex justify-between py-1 border-b border-slate-200/70">
+                            <span className="text-slate-600">Less: Cash / Custom Advances</span>
+                            <span className="font-mono font-medium text-red-700 tabular-nums">
+                              -{formatINR(sum.cashAdvance + sum.customAdvance)}
+                            </span>
+                          </div>
+                        )}
+                        {!hideSalary && sum.totalSettled > 0 && (
+                          <div className="flex justify-between py-1 border-b border-slate-200/70">
+                            <span className="text-slate-600">
+                              Less: Salary Settled ({sum.settlementCount})
+                            </span>
+                            <span className="font-mono font-medium text-slate-700 tabular-nums">
+                              -{formatINR(sum.totalSettled)}
+                            </span>
+                          </div>
+                        )}
+                        <div className="flex justify-between pt-1 text-sm font-semibold">
+                          <span className="text-slate-900">
+                            {hideSalary
+                              ? 'Total Advances Taken'
+                              : cardBalanceScope === 'month'
+                                ? 'Month Net Balance'
+                                : 'Net Payable Balance'}
+                          </span>
+                          <span
+                            className={`font-mono tabular-nums ${
+                              hideSalary
+                                ? 'text-red-700'
+                                : sum.netPayable >= 0
+                                  ? 'text-emerald-800'
+                                  : 'text-red-700'
+                            }`}
+                          >
+                            {hideSalary ? formatINR(sum.totalAdvances) : formatINR(sum.netPayable)}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Quick Actions */}
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => onOpenGiveAdvance(cardEmployee.id, 'daily_food')}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-orange-700 rounded-md hover:bg-orange-800 whitespace-nowrap"
+                        >
+                          <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Daily Advance</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onOpenGiveAdvance(cardEmployee.id, 'weekly_food')}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-amber-900 bg-amber-100 border border-amber-300 rounded-md hover:bg-amber-200 whitespace-nowrap"
+                        >
+                          <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Weekly Advance</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setIndivDetailsEmpId(cardEmployee.id)}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-md hover:bg-slate-50 whitespace-nowrap"
+                        >
+                          <ReceiptIndianRupee className="w-3.5 h-3.5 text-orange-700" aria-hidden="true" />
+                          <span>Full Payment Details</span>
+                        </button>
+                      </div>
+
+                      {/* Side-by-Side Daily Advances & Weekly Advances */}
+                      <div className="pt-2 border-t border-slate-100 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-600">
+                            Daily &amp; Weekly Advances ({scopeLabel})
+                          </h4>
+                          <span className="text-[11px] font-mono text-slate-500">
+                            Click date to highlight
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-start">
+                          {/* Left Sub-Panel: Daily Advances */}
+                          <div
+                            data-testid="employee-daily-advances-panel"
+                            className="border border-orange-200 rounded-md overflow-hidden bg-white"
+                          >
+                            <div className="px-2.5 py-2 bg-orange-50/90 border-b border-orange-200 flex items-center justify-between gap-1.5">
+                              <div className="min-w-0">
+                                <div className="text-xs font-semibold text-orange-950 truncate">
+                                  Daily Advances ({dailyAdvances.length})
+                                </div>
+                                <div className="font-mono text-xs font-bold text-red-700 tabular-nums">
+                                  -{formatINR(dailyTotal)}
+                                </div>
+                              </div>
                               <button
-                                key={opt.id}
                                 type="button"
-                                disabled={cardLocked}
-                                onClick={() => setCardStatus(opt.id)}
-                                className={`py-2 text-xs font-semibold rounded-md border transition-colors disabled:opacity-60 ${
-                                  cardStatus === opt.id
-                                    ? opt.cls
-                                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
-                                }`}
+                                onClick={() => onOpenGiveAdvance(cardEmployee.id, 'daily_food')}
+                                aria-label={`Add daily advance for ${cardEmployee.fullName}`}
+                                className="inline-flex items-center gap-0.5 px-2 py-1 text-[10.5px] font-semibold text-orange-900 bg-white border border-orange-300 rounded hover:bg-orange-100 shrink-0"
                               >
-                                {opt.label}
+                                <Plus className="w-3 h-3" aria-hidden="true" />
+                                <span>Daily</span>
                               </button>
+                            </div>
+                            {dailyAdvances.length === 0 ? (
+                              <div className="p-3 text-center text-[11px] text-slate-500">
+                                No daily advances in {scopeLabel}.
+                              </div>
+                            ) : (
+                              <div className="divide-y divide-slate-100 max-h-[300px] overflow-y-auto">
+                                {dailyAdvances.map(renderAdvanceEntryRow)}
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Right Sub-Panel: Weekly Advances */}
+                          <div
+                            data-testid="employee-weekly-advances-panel"
+                            className="border border-amber-200 rounded-md overflow-hidden bg-white"
+                          >
+                            <div className="px-2.5 py-2 bg-amber-50/90 border-b border-amber-200 flex items-center justify-between gap-1.5">
+                              <div className="min-w-0">
+                                <div className="text-xs font-semibold text-amber-950 truncate">
+                                  Weekly Advances ({weeklyAdvances.length})
+                                </div>
+                                <div className="font-mono text-xs font-bold text-red-700 tabular-nums">
+                                  -{formatINR(weeklyTotal)}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => onOpenGiveAdvance(cardEmployee.id, 'weekly_food')}
+                                aria-label={`Add weekly advance for ${cardEmployee.fullName}`}
+                                className="inline-flex items-center gap-0.5 px-2 py-1 text-[10.5px] font-semibold text-amber-950 bg-white border border-amber-300 rounded hover:bg-amber-100 shrink-0"
+                              >
+                                <Plus className="w-3 h-3" aria-hidden="true" />
+                                <span>Weekly</span>
+                              </button>
+                            </div>
+                            {weeklyAdvances.length === 0 ? (
+                              <div className="p-3 text-center text-[11px] text-slate-500">
+                                No weekly advances in {scopeLabel}.
+                              </div>
+                            ) : (
+                              <div className="divide-y divide-slate-100 max-h-[300px] overflow-y-auto">
+                                {weeklyAdvances.map(renderAdvanceEntryRow)}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Cash & Other Advances (when present) */}
+                      {otherAdvances.length > 0 && (
+                        <div className="pt-2 border-t border-slate-100 space-y-1.5">
+                          <div className="flex items-center justify-between text-xs">
+                            <h4 className="font-semibold uppercase tracking-wider text-slate-600">
+                              Cash &amp; Other Advances ({otherAdvances.length})
+                            </h4>
+                            <span className="font-mono font-bold text-red-700 tabular-nums">
+                              -{formatINR(otherTotal)}
+                            </span>
+                          </div>
+                          <div className="divide-y divide-slate-100 border border-slate-200 rounded-md max-h-40 overflow-y-auto">
+                            {otherAdvances.map((adv) => (
+                              <div key={adv.id}>
+                                <div className="px-2.5 pt-1.5 text-[10px] font-medium text-slate-500">
+                                  {adv.categoryLabel}
+                                </div>
+                                {renderAdvanceEntryRow(adv)}
+                              </div>
                             ))}
                           </div>
                         </div>
+                      )}
 
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                          <div>
-                            <label htmlFor="card-proj" className="block text-xs font-medium text-slate-700 mb-1">
-                              Project Site Worked
-                            </label>
-                            <select
-                              id="card-proj"
-                              disabled={cardLocked}
-                              value={cardProjectId}
-                              onChange={(e) => {
-                                const nextP = e.target.value;
-                                setCardProjectId(nextP);
-                                const firstT = towers.find((t) => t.projectId === nextP);
-                                setCardTowerId(firstT?.id || '');
-                              }}
-                              className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-md disabled:bg-slate-100"
-                            >
-                              <option value="">Select Project</option>
-                              {projects.map((p) => (
-                                <option key={p.id} value={p.id}>
-                                  {p.name}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-
-                          <div>
-                            <label htmlFor="card-twr" className="block text-xs font-medium text-slate-700 mb-1">
-                              Tower / Block Worked
-                            </label>
-                            <select
-                              id="card-twr"
-                              disabled={cardLocked}
-                              value={cardTowerId}
-                              onChange={(e) => setCardTowerId(e.target.value)}
-                              className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-md disabled:bg-slate-100"
-                            >
-                              {!isSupervisor && <option value="">Any / General Site</option>}
-                              {towers
-                                .filter((t) => !cardProjectId || t.projectId === cardProjectId)
-                                .map((t) => (
-                                  <option key={t.id} value={t.id}>
-                                    {t.name}
-                                  </option>
-                                ))}
-                            </select>
-                          </div>
-                        </div>
-
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                          <div>
-                            <label htmlFor="card-in-time" className="block text-xs font-medium text-slate-700 mb-1">
-                              In Time (Check-In)
-                            </label>
-                            <input
-                              id="card-in-time"
-                              type="time"
-                              disabled={cardLocked || cardStatus === 'absent'}
-                              value={cardStatus === 'absent' ? '' : cardInTime}
-                              onChange={(e) => setCardInTime(e.target.value)}
-                              className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-md disabled:bg-slate-100"
-                            />
-                          </div>
-                          <div>
-                            <div className="flex items-center justify-between mb-1">
-                              <label htmlFor="card-out-time" className="block text-xs font-medium text-slate-700">
-                                Out Time (Check-Out)
-                              </label>
-                              {cardDayRecord && cardDayRecord.status !== 'absent' && !cardDayRecord.outTime && (
-                                <button
-                                  type="button"
-                                  onClick={async () => {
-                                    const outNow = getCurrentHHMM();
-                                    await punchAttendanceOut({
-                                      attendanceId: cardDayRecord.id,
-                                      employeeId: cardEmployee.id,
-                                      date: cardSelectedDate,
-                                      outTime: outNow,
-                                    });
-                                    setCardOutTime(outNow);
-                                    setCardSavedMsg(`Checked out on ${cardSelectedDate} at ${outNow}`);
-                                  }}
-                                  className="text-[10.5px] font-semibold text-amber-800 hover:underline"
-                                >
-                                  Punch Out Now
-                                </button>
-                              )}
-                            </div>
-                            <input
-                              id="card-out-time"
-                              type="time"
-                              disabled={cardLocked || cardStatus === 'absent'}
-                              value={cardStatus === 'absent' ? '' : cardOutTime}
-                              onChange={(e) => setCardOutTime(e.target.value)}
-                              className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-md disabled:bg-slate-100"
-                            />
+                      {/* Recent Salary Settlements */}
+                      {!hideSalary && activeDetails.settlementEntries.length > 0 && (
+                        <div className="pt-2 border-t border-slate-100 space-y-1.5">
+                          <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-600">
+                            Salary Settlements ({activeDetails.settlementEntries.length})
+                          </h4>
+                          <div className="space-y-1.5 max-h-36 overflow-y-auto">
+                            {activeDetails.settlementEntries.map((stl) => (
+                              <div
+                                key={stl.id}
+                                className="px-3 py-2 bg-emerald-50/70 border border-emerald-200 rounded text-xs flex items-center justify-between gap-2"
+                              >
+                                <div className="min-w-0">
+                                  <div className="font-mono font-semibold text-emerald-950">
+                                    {stl.settledDate}
+                                  </div>
+                                  <div className="text-[11px] text-emerald-800 truncate">
+                                    {stl.paymentMode.toUpperCase()}
+                                    {stl.paymentApp ? ` · ${stl.paymentApp}` : ''} ·{' '}
+                                    {stl.notes || 'Settlement'}
+                                  </div>
+                                </div>
+                                <div className="inline-flex items-center gap-2 shrink-0">
+                                  <div className="font-mono font-bold text-emerald-900 tabular-nums">
+                                    {formatINR(stl.netPaid)}
+                                  </div>
+                                  {isAdmin && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setPendingPayrollDelete({
+                                          kind: 'settlement',
+                                          id: stl.id,
+                                          title: 'Delete Wrong Salary Settlement',
+                                          summary: `${cardEmployee.fullName} (${cardEmployee.empCode}) · Settled ${stl.settledDate} (${stl.periodStart} → ${stl.periodEnd})`,
+                                          amountText: `${formatINR(stl.netPaid)} (${stl.paymentMode.toUpperCase()})`,
+                                        })
+                                      }
+                                      aria-label={`Delete salary settlement on ${stl.settledDate}`}
+                                      title="Delete wrongly entered settlement"
+                                      className="p-1 text-emerald-700/70 hover:text-red-700 rounded hover:bg-red-50"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            ))}
                           </div>
                         </div>
-
-                        {(() => {
-                          const dur = computeWorkedHoursFromInOut(cardInTime, cardOutTime);
-                          if (!dur.valid || cardStatus === 'absent') return null;
-                          return (
-                            <div className="flex items-center gap-1.5 text-[11px] font-mono text-slate-600 bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5">
-                              <Clock className="w-3.5 h-3.5 text-orange-700" aria-hidden="true" />
-                              <span>
-                                Shift duration: <strong>{dur.totalHours}h</strong>
-                                {dur.overtimeHoursEstimate > 0 ? ` (Est. +${dur.overtimeHoursEstimate}h OT over 9h)` : ''}
-                              </span>
-                            </div>
-                          );
-                        })()}
-
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                          <div>
-                            <label htmlFor="card-ot" className="block text-xs font-medium text-slate-700 mb-1">
-                              Overtime Hours (OT)
-                            </label>
-                            <input
-                              id="card-ot"
-                              type="number"
-                              min="0"
-                              max="16"
-                              step="0.5"
-                              disabled={cardLocked || cardStatus === 'absent'}
-                              value={cardStatus === 'absent' ? '0' : cardOtHours}
-                              onChange={(e) => setCardOtHours(e.target.value)}
-                              className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-md disabled:bg-slate-100"
-                            />
-                          </div>
-                          <div>
-                            <label htmlFor="card-date-input" className="block text-xs font-medium text-slate-700 mb-1">
-                              Selected Date
-                            </label>
-                            <input
-                              id="card-date-input"
-                              type="date"
-                              value={cardSelectedDate}
-                              onChange={(e) => {
-                                const d = e.target.value;
-                                setCardSelectedDate(d);
-                                if (d.length >= 7) setCardMonth(d.slice(0, 7));
-                              }}
-                              className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-md"
-                            />
-                          </div>
-                        </div>
-
-                        <div>
-                          <label htmlFor="card-notes" className="block text-xs font-medium text-slate-700 mb-1">
-                            Work / Shift Note (Optional)
-                          </label>
-                          <input
-                            id="card-notes"
-                            type="text"
-                            disabled={cardLocked}
-                            value={cardNotes}
-                            onChange={(e) => setCardNotes(e.target.value)}
-                            placeholder="e.g. Night flooring shift in Flat 301"
-                            className="w-full px-3 py-2 text-xs border border-slate-300 rounded-md disabled:bg-slate-100"
-                          />
-                        </div>
-
-                        <button
-                          type="submit"
-                          disabled={cardSaving || cardLocked}
-                          className="w-full py-2.5 text-sm font-semibold text-white bg-orange-700 rounded-md hover:bg-orange-800 disabled:opacity-50"
-                        >
-                          {cardLocked ? 'Attendance Locked (Use Edit Above)' : cardSaving ? 'Saving...' : 'Save Day Attendance'}
-                        </button>
-                      </form>
-                    );
-                  })()}
-
-                  <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="text-slate-600">
-                      Month Advances:{' '}
-                      <strong className="font-mono text-red-700">
-                        {formatINR(employeeCardData.monthAdvancesTotal)}
-                      </strong>
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => onOpenGiveAdvance(cardEmployee.id)}
-                      className="text-orange-700 font-semibold hover:underline"
-                    >
-                      + Give Advance to {cardEmployee.fullName.split(' ')[0]}
-                    </button>
-                  </div>
-                </div>
+                      )}
+                    </aside>
+                  );
+                })()}
               </div>
             </>
           )}
@@ -3017,7 +3820,15 @@ export function AttendancePayrollView({
                                   </button>
                                   <button
                                     type="button"
-                                    onClick={() => deleteAdvance(adv.id)}
+                                    onClick={() =>
+                                      setPendingPayrollDelete({
+                                        kind: 'advance',
+                                        id: adv.id,
+                                        title: 'Delete Wrong Advance Entry',
+                                        summary: `${adv.employeeName} (${adv.empCode}) · ${getAdvanceCategoryLabel(adv)} on ${adv.date}`,
+                                        amountText: `-${formatINR(adv.amount)} (${adv.paymentMode.toUpperCase()})`,
+                                      })
+                                    }
                                     aria-label={`Delete advance for ${adv.employeeName} on ${adv.date}`}
                                     className="p-1.5 text-slate-400 hover:text-red-700 rounded hover:bg-red-50"
                                   >
@@ -3041,10 +3852,7 @@ export function AttendancePayrollView({
       {/* TAB 4: UNIFIED EMPLOYEE-WISE PAYROLL, ADVANCES & TOTAL EXPENSES (ADMIN ONLY) */}
       {activeTab === 'payroll' && isAdmin && (() => {
         const { rows: ledgerRows, totals } = payrollLedgerOverview;
-        const periodLabel =
-          periodStart || periodEnd
-            ? `${periodStart || 'Start'} to ${periodEnd || 'Today'}`
-            : 'All Recorded Days';
+        const periodLabel = payrollPeriodRange.label;
         const scopeProjName =
           payrollProjectFilter === 'all'
             ? 'All Projects'
@@ -3055,13 +3863,41 @@ export function AttendancePayrollView({
             : towers.find((t) => t.id === payrollTowerFilter)?.name || 'Selected Tower';
         const scopeLabel = `${scopeProjName} · ${scopeTowerName}`;
         const hasPayrollFilters = Boolean(
-          periodStart ||
+          payrollPeriodMode !== 'all' ||
+            periodStart ||
             periodEnd ||
             payrollSearch.trim() ||
             payrollProjectFilter !== 'all' ||
             payrollTowerFilter !== 'all' ||
             payrollOnlyActivity
         );
+
+        const handleSelectPayrollMode = (mode: PayrollPeriodMode) => {
+          setPayrollPeriodMode(mode);
+          if (mode === 'weekly' || mode === 'monthly' || mode === 'yearly') {
+            setBreakdownGranularity(mode);
+          }
+        };
+
+        const handleShiftPayrollPeriod = (delta: -1 | 1) => {
+          if (
+            payrollPeriodMode !== 'weekly' &&
+            payrollPeriodMode !== 'monthly' &&
+            payrollPeriodMode !== 'yearly'
+          ) {
+            return;
+          }
+          const next = shiftPayrollPeriodAnchor({
+            mode: payrollPeriodMode,
+            anchorDate: payrollAnchorDate,
+            yearMonth: payrollMonth,
+            year: payrollYear,
+            delta,
+          });
+          setPayrollAnchorDate(next.anchorDate);
+          setPayrollMonth(next.yearMonth);
+          setPayrollYear(next.year);
+        };
 
         const handleExportPayrollCsv = () => {
           const csv = buildEmployeePayrollExpenseCsv(payrollLedgerOverview, periodLabel);
@@ -3114,7 +3950,7 @@ export function AttendancePayrollView({
 
         return (
           <section className="space-y-4">
-            {/* Unified Header, Filters & Exports */}
+            {/* Unified Header, Period Switcher, Filters & Exports */}
             <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-4">
               <div className="flex flex-wrap items-start justify-between gap-4">
                 <div className="flex-1 min-w-[260px]">
@@ -3122,13 +3958,58 @@ export function AttendancePayrollView({
                     Employee-Wise Payroll, Advances &amp; Total Expenses
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    View every worker&apos;s wages, food/cash/custom advances, total worker cost
-                    (Wages + Advances), settlements, and net payable in one place. Click any row
-                    arrow to inspect itemized advance entries inline.
+                    Switch seamlessly between Weekly, Monthly, Yearly, and All-Time employee
+                    payments. Expand any worker row to inspect or delete wrongly entered advances,
+                    attendance wages, or salary settlements.
                   </p>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <div className="inline-flex items-center gap-1 p-0.5 bg-slate-100 border border-slate-200 rounded-md">
+                    <button
+                      type="button"
+                      onClick={() => setPayrollSubView('ledger')}
+                      aria-pressed={payrollSubView === 'ledger'}
+                      data-testid="payroll-view-ledger-btn"
+                      className={`px-2.5 py-1 text-xs font-semibold rounded ${
+                        payrollSubView === 'ledger'
+                          ? 'bg-slate-900 text-white'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Employee Ledger
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPayrollSubView('period_breakdown')}
+                      aria-pressed={payrollSubView === 'period_breakdown'}
+                      data-testid="payroll-view-breakdown-btn"
+                      className={`px-2.5 py-1 text-xs font-semibold rounded ${
+                        payrollSubView === 'period_breakdown'
+                          ? 'bg-slate-900 text-white'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      W / M / Y Summary
+                    </button>
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        onClick={() => setPayrollSubView('audit')}
+                        aria-pressed={payrollSubView === 'audit'}
+                        data-testid="payroll-view-audit-btn"
+                        className={`px-2.5 py-1 text-xs font-semibold rounded inline-flex items-center gap-1 ${
+                          payrollSubView === 'audit'
+                            ? 'bg-slate-900 text-white'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        <History className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Deletion Audit ({paymentDeletionLogs.length})</span>
+                      </button>
+                    )}
+                  </div>
+
                   <button
                     type="button"
                     onClick={() => onOpenGiveAdvance()}
@@ -3156,8 +4037,173 @@ export function AttendancePayrollView({
                 </div>
               </div>
 
+              {/* Weekly / Monthly / Yearly / All-Time Period Controls */}
+              <div className="flex flex-wrap items-center justify-between gap-3 p-3 bg-slate-50 border border-slate-200 rounded-md">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                    Pay Period:
+                  </span>
+                  <div
+                    className="inline-flex flex-wrap items-center gap-1 p-0.5 bg-white border border-slate-200 rounded-md"
+                    role="group"
+                    aria-label="Payroll period frequency"
+                  >
+                    {(
+                      [
+                        { id: 'weekly', label: 'Weekly' },
+                        { id: 'monthly', label: 'Monthly' },
+                        { id: 'yearly', label: 'Yearly' },
+                        { id: 'all', label: 'All-Time' },
+                        { id: 'custom', label: 'Custom Dates' },
+                      ] as const
+                    ).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => handleSelectPayrollMode(m.id)}
+                        aria-pressed={payrollPeriodMode === m.id}
+                        data-testid={`payroll-mode-${m.id}`}
+                        className={`px-2.5 py-1 text-xs font-semibold rounded transition-colors ${
+                          payrollPeriodMode === m.id
+                            ? 'bg-orange-700 text-white'
+                            : 'text-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Contextual Anchor Controls */}
+                <div className="flex flex-wrap items-center gap-2">
+                  {(payrollPeriodMode === 'weekly' ||
+                    payrollPeriodMode === 'monthly' ||
+                    payrollPeriodMode === 'yearly') && (
+                    <button
+                      type="button"
+                      onClick={() => handleShiftPayrollPeriod(-1)}
+                      aria-label={`Previous ${payrollPeriodMode} period`}
+                      className="p-1.5 text-slate-700 bg-white border border-slate-300 rounded hover:bg-slate-100"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+
+                  {payrollPeriodMode === 'weekly' && (
+                    <div className="flex items-center gap-2">
+                      <label htmlFor="pay-week-anchor" className="text-[11px] font-medium text-slate-600">
+                        Week Date:
+                      </label>
+                      <input
+                        id="pay-week-anchor"
+                        type="date"
+                        value={payrollAnchorDate}
+                        onChange={(e) => {
+                          const d = e.target.value || today;
+                          setPayrollAnchorDate(d);
+                          setPayrollMonth(d.slice(0, 7));
+                          setPayrollYear(d.slice(0, 4));
+                        }}
+                        className="px-2.5 py-1 text-xs font-mono bg-white border border-slate-300 rounded"
+                      />
+                    </div>
+                  )}
+
+                  {payrollPeriodMode === 'monthly' && (
+                    <div className="flex items-center gap-2">
+                      <label htmlFor="pay-month-picker" className="text-[11px] font-medium text-slate-600">
+                        Month:
+                      </label>
+                      <input
+                        id="pay-month-picker"
+                        type="month"
+                        value={payrollMonth}
+                        onChange={(e) => {
+                          const ym = e.target.value || today.slice(0, 7);
+                          setPayrollMonth(ym);
+                          setPayrollYear(ym.slice(0, 4));
+                          setPayrollAnchorDate(`${ym}-01`);
+                        }}
+                        className="px-2.5 py-1 text-xs font-mono bg-white border border-slate-300 rounded"
+                      />
+                    </div>
+                  )}
+
+                  {payrollPeriodMode === 'yearly' && (
+                    <div className="flex items-center gap-2">
+                      <label htmlFor="pay-year-picker" className="text-[11px] font-medium text-slate-600">
+                        Year:
+                      </label>
+                      <select
+                        id="pay-year-picker"
+                        value={payrollYear}
+                        onChange={(e) => {
+                          const yr = e.target.value;
+                          setPayrollYear(yr);
+                          setPayrollMonth(`${yr}-${payrollMonth.slice(5, 7) || '01'}`);
+                          setPayrollAnchorDate(`${yr}-01-01`);
+                        }}
+                        className="px-2.5 py-1 text-xs font-mono bg-white border border-slate-300 rounded"
+                      >
+                        {availablePayrollYears.map((yr) => (
+                          <option key={yr} value={yr}>
+                            {yr}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  {(payrollPeriodMode === 'weekly' ||
+                    payrollPeriodMode === 'monthly' ||
+                    payrollPeriodMode === 'yearly') && (
+                    <button
+                      type="button"
+                      onClick={() => handleShiftPayrollPeriod(1)}
+                      aria-label={`Next ${payrollPeriodMode} period`}
+                      className="p-1.5 text-slate-700 bg-white border border-slate-300 rounded hover:bg-slate-100"
+                    >
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+
+                  {payrollPeriodMode === 'custom' && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label htmlFor="pay-start" className="text-[11px] font-medium text-slate-600">
+                        From:
+                      </label>
+                      <input
+                        id="pay-start"
+                        type="date"
+                        value={periodStart}
+                        onChange={(e) => setPeriodStart(e.target.value)}
+                        className="px-2 py-1 text-xs font-mono bg-white border border-slate-300 rounded"
+                      />
+                      <label htmlFor="pay-end" className="text-[11px] font-medium text-slate-600">
+                        To:
+                      </label>
+                      <input
+                        id="pay-end"
+                        type="date"
+                        value={periodEnd}
+                        onChange={(e) => setPeriodEnd(e.target.value)}
+                        className="px-2 py-1 text-xs font-mono bg-white border border-slate-300 rounded"
+                      />
+                    </div>
+                  )}
+
+                  <span
+                    data-testid="payroll-active-period-label"
+                    className="px-2.5 py-1 text-xs font-mono font-semibold text-slate-800 bg-white border border-slate-200 rounded"
+                  >
+                    {periodLabel}
+                  </span>
+                </div>
+              </div>
+
               {/* Filter Strip */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 pt-3 border-t border-slate-100">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-1">
                 <div className="lg:col-span-2">
                   <label htmlFor="pay-search" className="block text-[11px] font-medium text-slate-500 mb-1">
                     Search Worker
@@ -3215,32 +4261,6 @@ export function AttendancePayrollView({
                     ))}
                   </select>
                 </div>
-
-                <div>
-                  <label htmlFor="pay-start" className="block text-[11px] font-medium text-slate-500 mb-1">
-                    From Date
-                  </label>
-                  <input
-                    id="pay-start"
-                    type="date"
-                    value={periodStart}
-                    onChange={(e) => setPeriodStart(e.target.value)}
-                    className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
-                  />
-                </div>
-
-                <div>
-                  <label htmlFor="pay-end" className="block text-[11px] font-medium text-slate-500 mb-1">
-                    To Date
-                  </label>
-                  <input
-                    id="pay-end"
-                    type="date"
-                    value={periodEnd}
-                    onChange={(e) => setPeriodEnd(e.target.value)}
-                    className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
-                  />
-                </div>
               </div>
 
               {/* Secondary Controls: Sort, Only Activity Toggle, Clear */}
@@ -3282,6 +4302,7 @@ export function AttendancePayrollView({
                     <button
                       type="button"
                       onClick={() => {
+                        setPayrollPeriodMode('all');
                         setPeriodStart('');
                         setPeriodEnd('');
                         setPayrollSearch('');
@@ -3291,7 +4312,7 @@ export function AttendancePayrollView({
                       }}
                       className="text-xs font-medium text-orange-700 hover:text-orange-900 underline"
                     >
-                      Clear Filters
+                      Show All-Time
                     </button>
                   )}
                 </div>
@@ -3363,7 +4384,395 @@ export function AttendancePayrollView({
               </div>
             </div>
 
-            {/* Unified Employee-Wise Table + Expandable Inline Advance & Expense Breakdown */}
+            {/* SUB-VIEW A: WEEKLY / MONTHLY / YEARLY PERIOD BREAKDOWN */}
+            {payrollSubView === 'period_breakdown' && (
+              <div
+                data-testid="payroll-period-breakdown-panel"
+                className="bg-white border border-slate-200 rounded-lg overflow-hidden"
+              >
+                <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900">
+                      Weekly, Monthly &amp; Yearly Employee Payment Summary
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      Compare wages, advances, settlements, and net payable across every{' '}
+                      {breakdownGranularity === 'weekly'
+                        ? 'week'
+                        : breakdownGranularity === 'monthly'
+                          ? 'month'
+                          : 'year'}
+                      . Expand any period for worker-by-worker payments.
+                    </p>
+                  </div>
+                  <div className="inline-flex items-center gap-1 p-0.5 bg-white border border-slate-200 rounded-md">
+                    {(
+                      [
+                        { id: 'weekly', label: 'Weekly Wise' },
+                        { id: 'monthly', label: 'Monthly Wise' },
+                        { id: 'yearly', label: 'Yearly Wise' },
+                      ] as const
+                    ).map((g) => (
+                      <button
+                        key={g.id}
+                        type="button"
+                        onClick={() => setBreakdownGranularity(g.id)}
+                        aria-pressed={breakdownGranularity === g.id}
+                        data-testid={`breakdown-granularity-${g.id}`}
+                        className={`px-2.5 py-1 text-xs font-semibold rounded ${
+                          breakdownGranularity === g.id
+                            ? 'bg-orange-700 text-white'
+                            : 'text-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        {g.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-600">
+                        <th className="py-2.5 px-3">Period</th>
+                        <th className="py-2.5 px-2 text-right">Active Crew</th>
+                        <th className="py-2.5 px-2 text-right">Days / OT</th>
+                        <th className="py-2.5 px-2 text-right">Wages+OT</th>
+                        <th className="py-2.5 px-2 text-right">Total Adv</th>
+                        <th className="py-2.5 px-2 text-right">Settled</th>
+                        <th className="py-2.5 px-2 text-right">Paid Out</th>
+                        <th className="py-2.5 px-2 text-right">Net Payable</th>
+                        <th className="py-2.5 px-3 text-right">Inspect</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 text-xs">
+                      {payrollPeriodBreakdown.buckets.length === 0 ? (
+                        <tr>
+                          <td colSpan={9} className="py-10 text-center text-sm text-slate-500">
+                            No payroll activity recorded for the selected filters.
+                          </td>
+                        </tr>
+                      ) : (
+                        payrollPeriodBreakdown.buckets.map((b) => {
+                          const isBucketOpen = Boolean(expandedPeriodBuckets[b.periodKey]);
+                          return (
+                            <React.Fragment key={b.periodKey}>
+                              <tr className="hover:bg-slate-50/70">
+                                <td className="py-2.5 px-3">
+                                  <div className="flex items-center gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setExpandedPeriodBuckets((prev) => ({
+                                          ...prev,
+                                          [b.periodKey]: !prev[b.periodKey],
+                                        }))
+                                      }
+                                      aria-expanded={isBucketOpen}
+                                      aria-label={`Toggle workers for ${b.periodLabel}`}
+                                      className="p-1 text-slate-500 hover:text-slate-900 border border-slate-200 rounded"
+                                    >
+                                      {isBucketOpen ? (
+                                        <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                                      ) : (
+                                        <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+                                      )}
+                                    </button>
+                                    <div>
+                                      <div className="font-semibold text-slate-900">
+                                        {b.periodLabel}
+                                      </div>
+                                      <div className="text-[10.5px] font-mono text-slate-500">
+                                        {b.start} → {b.end}
+                                      </div>
+                                    </div>
+                                  </div>
+                                </td>
+                                <td className="py-2.5 px-2 text-right font-mono tabular-nums text-slate-700">
+                                  {b.activeWorkerCount}
+                                </td>
+                                <td className="py-2.5 px-2 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                                  {b.daysWorked}d
+                                  {b.overtimeHours > 0 ? ` +${b.overtimeHours}h` : ''}
+                                </td>
+                                <td className="py-2.5 px-2 text-right font-mono tabular-nums font-medium text-slate-900 whitespace-nowrap">
+                                  {formatINR(b.wagesEarned)}
+                                </td>
+                                <td className="py-2.5 px-2 text-right font-mono tabular-nums font-semibold text-red-700 whitespace-nowrap">
+                                  {formatINR(b.totalAdvances)}
+                                </td>
+                                <td className="py-2.5 px-2 text-right font-mono tabular-nums text-emerald-800 whitespace-nowrap">
+                                  {formatINR(b.totalSettled)}
+                                </td>
+                                <td className="py-2.5 px-2 text-right font-mono tabular-nums text-slate-800 whitespace-nowrap">
+                                  {formatINR(b.totalDisbursed)}
+                                </td>
+                                <td className="py-2.5 px-2 text-right font-mono tabular-nums font-bold text-slate-900 whitespace-nowrap">
+                                  {formatINR(b.netPayable)}
+                                </td>
+                                <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setPayrollPeriodMode(breakdownGranularity);
+                                      if (breakdownGranularity === 'weekly') {
+                                        setPayrollAnchorDate(b.start);
+                                        setPayrollMonth(b.start.slice(0, 7));
+                                        setPayrollYear(b.start.slice(0, 4));
+                                      } else if (breakdownGranularity === 'monthly') {
+                                        setPayrollMonth(b.periodKey);
+                                        setPayrollYear(b.periodKey.slice(0, 4));
+                                        setPayrollAnchorDate(b.start);
+                                      } else {
+                                        setPayrollYear(b.periodKey);
+                                        setPayrollMonth(`${b.periodKey}-01`);
+                                        setPayrollAnchorDate(`${b.periodKey}-01-01`);
+                                      }
+                                      setPayrollSubView('ledger');
+                                    }}
+                                    className="px-2.5 py-1 text-[11px] font-semibold text-orange-800 bg-orange-50 border border-orange-200 rounded hover:bg-orange-100"
+                                  >
+                                    Open Ledger
+                                  </button>
+                                </td>
+                              </tr>
+
+                              {isBucketOpen && (
+                                <tr className="bg-slate-50/90">
+                                  <td colSpan={9} className="px-4 py-3 border-t border-slate-200">
+                                    <div className="bg-white border border-slate-200 rounded-md overflow-hidden">
+                                      <table className="w-full text-left border-collapse text-xs">
+                                        <thead>
+                                          <tr className="bg-slate-100/70 border-b border-slate-200 text-[11px] text-slate-600">
+                                            <th className="py-1.5 px-3">Employee</th>
+                                            <th className="py-1.5 px-2 text-right">Days / OT</th>
+                                            <th className="py-1.5 px-2 text-right">Wages+OT</th>
+                                            <th className="py-1.5 px-2 text-right">Advances</th>
+                                            <th className="py-1.5 px-2 text-right">Settled</th>
+                                            <th className="py-1.5 px-3 text-right">Net Payable</th>
+                                          </tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-slate-100">
+                                          {b.workerPayments.map((wp) => (
+                                            <tr key={wp.employee.id} className="hover:bg-slate-50/70">
+                                              <td className="py-1.5 px-3">
+                                                <button
+                                                  type="button"
+                                                  onClick={() => setIndivDetailsEmpId(wp.employee.id)}
+                                                  className="font-semibold text-slate-900 hover:text-orange-700 underline decoration-slate-300"
+                                                >
+                                                  {wp.employee.fullName} ({wp.employee.empCode})
+                                                </button>
+                                              </td>
+                                              <td className="py-1.5 px-2 text-right font-mono tabular-nums text-slate-600">
+                                                {wp.effectiveDaysWorked}d
+                                                {wp.overtimeHours > 0 ? ` +${wp.overtimeHours}h` : ''}
+                                              </td>
+                                              <td className="py-1.5 px-2 text-right font-mono tabular-nums">
+                                                {formatINR(wp.totalEarned)}
+                                              </td>
+                                              <td className="py-1.5 px-2 text-right font-mono tabular-nums text-red-700">
+                                                {formatINR(wp.totalAdvances)}
+                                              </td>
+                                              <td className="py-1.5 px-2 text-right font-mono tabular-nums text-emerald-800">
+                                                {formatINR(wp.totalSettled)}
+                                              </td>
+                                              <td className="py-1.5 px-3 text-right font-mono tabular-nums font-bold text-slate-900">
+                                                {formatINR(wp.netPayable)}
+                                              </td>
+                                            </tr>
+                                          ))}
+                                        </tbody>
+                                      </table>
+                                    </div>
+                                  </td>
+                                </tr>
+                              )}
+                            </React.Fragment>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {/* SUB-VIEW C: IMMUTABLE ADMIN DELETION AUDIT TRAIL */}
+            {payrollSubView === 'audit' && isAdmin && (() => {
+              const cleanAuditQ = auditSearch.trim().toLowerCase();
+              const filteredAuditLogs = [...paymentDeletionLogs]
+                .sort((a, b) => (b.deletedAt || '').localeCompare(a.deletedAt || ''))
+                .filter((log) => {
+                  if (auditTypeFilter !== 'all' && log.recordType !== auditTypeFilter) return false;
+                  if (cleanAuditQ) {
+                    const hay = `${log.employeeName} ${log.empCode} ${log.deletedByName} ${
+                      log.deletedByEmail || ''
+                    } ${log.categoryLabel} ${log.entrySummary}`.toLowerCase();
+                    if (!hay.includes(cleanAuditQ)) return false;
+                  }
+                  return true;
+                });
+
+              const handleExportAuditCsv = () => {
+                const csv = buildPaymentDeletionAuditCsv(filteredAuditLogs);
+                triggerDownloadBlob(
+                  new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8;' }),
+                  `AVY_INFRA_Payment_Deletion_Audit_${today}.csv`
+                );
+              };
+
+              return (
+                <div
+                  data-testid="payroll-deletion-audit-panel"
+                  className="bg-white border border-slate-200 rounded-lg overflow-hidden"
+                >
+                  <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h3 className="text-sm font-semibold text-slate-900">
+                        Admin Payment Deletion Audit Trail
+                      </h3>
+                      <p className="text-xs text-slate-500">
+                        Permanent log showing exact date &amp; time of deletion and the Admin who
+                        deleted an advance, settlement, or attendance wage entry.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        value={auditTypeFilter}
+                        onChange={(e) =>
+                          setAuditTypeFilter(e.target.value as 'all' | PaymentDeletionRecordType)
+                        }
+                        aria-label="Filter deletion audit by record type"
+                        className="px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md text-slate-800"
+                      >
+                        <option value="all">All Record Types</option>
+                        <option value="advance">Advances</option>
+                        <option value="settlement">Settlements</option>
+                        <option value="attendance_wage">Attendance Wages</option>
+                      </select>
+                      <div className="relative">
+                        <Search
+                          className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2"
+                          aria-hidden="true"
+                        />
+                        <input
+                          type="text"
+                          value={auditSearch}
+                          onChange={(e) => setAuditSearch(e.target.value)}
+                          placeholder="Search worker or admin..."
+                          aria-label="Search deletion audit logs"
+                          className="pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-300 rounded-md w-48 focus:outline-none focus:ring-2 focus:ring-orange-600"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleExportAuditCsv}
+                        disabled={filteredAuditLogs.length === 0}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 disabled:opacity-50"
+                      >
+                        <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-700" aria-hidden="true" />
+                        <span>Export Audit CSV</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-600">
+                          <th className="py-2.5 px-3">Deleted Date &amp; Time</th>
+                          <th className="py-2.5 px-2.5">Deleted By (Admin)</th>
+                          <th className="py-2.5 px-2">Record Type</th>
+                          <th className="py-2.5 px-2.5">Employee</th>
+                          <th className="py-2.5 px-2">Original Date</th>
+                          <th className="py-2.5 px-2.5">Category &amp; Details</th>
+                          <th className="py-2.5 px-3 text-right">Amount</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 text-xs">
+                        {filteredAuditLogs.length === 0 ? (
+                          <tr>
+                            <td colSpan={7} className="py-10 text-center text-sm text-slate-500">
+                              No deleted payment records recorded yet.
+                            </td>
+                          </tr>
+                        ) : (
+                          filteredAuditLogs.map((log) => (
+                            <tr key={log.id} className="hover:bg-slate-50/70">
+                              <td className="py-2.5 px-3 whitespace-nowrap">
+                                <div className="font-mono font-semibold text-slate-900">
+                                  {log.deletedDate}
+                                </div>
+                                <div className="text-[11px] font-mono text-slate-500">
+                                  {new Date(log.deletedAt).toLocaleTimeString('en-IN', {
+                                    hour: '2-digit',
+                                    minute: '2-digit',
+                                    second: '2-digit',
+                                  })}
+                                </div>
+                              </td>
+                              <td className="py-2.5 px-2.5">
+                                <div className="font-semibold text-slate-900">
+                                  {log.deletedByName}
+                                </div>
+                                <div className="text-[11px] text-slate-500">
+                                  <span className="uppercase font-semibold text-slate-700">
+                                    {log.deletedByRole}
+                                  </span>
+                                  {log.deletedByEmail ? ` · ${log.deletedByEmail}` : ''}
+                                </div>
+                              </td>
+                              <td className="py-2.5 px-2 whitespace-nowrap">
+                                <span
+                                  className={`inline-block px-2 py-0.5 text-[11px] font-semibold rounded border ${
+                                    log.recordType === 'advance'
+                                      ? 'bg-red-50 text-red-800 border-red-200'
+                                      : log.recordType === 'settlement'
+                                        ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                        : 'bg-slate-100 text-slate-700 border-slate-200'
+                                  }`}
+                                >
+                                  {log.recordType === 'advance'
+                                    ? 'Advance'
+                                    : log.recordType === 'settlement'
+                                      ? 'Settlement'
+                                      : 'Attendance Wage'}
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-2.5">
+                                <div className="font-semibold text-slate-900">
+                                  {log.employeeName}
+                                </div>
+                                <div className="text-[11px] font-mono text-slate-500">
+                                  {log.empCode}
+                                </div>
+                              </td>
+                              <td className="py-2.5 px-2 font-mono text-slate-700 whitespace-nowrap">
+                                {log.entryDate}
+                              </td>
+                              <td className="py-2.5 px-2.5 max-w-[260px]">
+                                <div className="font-medium text-slate-800">{log.categoryLabel}</div>
+                                <div className="text-[11px] text-slate-500 truncate" title={log.entrySummary}>
+                                  {log.entrySummary || '—'}
+                                </div>
+                              </td>
+                              <td className="py-2.5 px-3 text-right font-mono font-bold tabular-nums text-red-700 whitespace-nowrap">
+                                {formatINR(log.amount)}
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* SUB-VIEW B: UNIFIED EMPLOYEE-WISE TABLE + EXPANDABLE ADVANCES & SETTLEMENTS */}
+            {payrollSubView === 'ledger' && (
             <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse">
@@ -3556,7 +4965,7 @@ export function AttendancePayrollView({
                               </td>
                             </tr>
 
-                            {/* Expandable Inline Advance & Worker Expense Breakdown Row */}
+                            {/* Expandable Inline Advance & Settlement Breakdown Row */}
                             {isExpanded && (
                               <tr className="bg-slate-50/90">
                                 <td colSpan={11} className="px-4 py-3.5 border-t border-slate-200">
@@ -3696,7 +5105,15 @@ export function AttendancePayrollView({
                                                           </button>
                                                           <button
                                                             type="button"
-                                                            onClick={() => deleteAdvance(adv.id)}
+                                                            onClick={() =>
+                                                              setPendingPayrollDelete({
+                                                                kind: 'advance',
+                                                                id: adv.id,
+                                                                title: 'Delete Wrong Advance Entry',
+                                                                summary: `${sum.employee.fullName} (${sum.employee.empCode}) · ${adv.categoryLabel} on ${adv.date}`,
+                                                                amountText: `-${formatINR(adv.amount)} (${adv.paymentMode.toUpperCase()})`,
+                                                              })
+                                                            }
                                                             aria-label={`Remove advance ${adv.categoryLabel} on ${adv.date}`}
                                                             className="p-1 text-slate-400 hover:text-red-700 rounded hover:bg-red-50"
                                                           >
@@ -3717,19 +5134,107 @@ export function AttendancePayrollView({
                                       )}
                                     </div>
 
+                                    {/* Itemized Salary Settlements Table with Admin Delete */}
                                     {settlementEntries.length > 0 && (
-                                      <div className="bg-white border border-slate-200 rounded-md px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2">
-                                        <span className="font-semibold text-emerald-800">
-                                          Salary Settlements ({settlementEntries.length}):
-                                        </span>
-                                        <span className="font-mono text-slate-700">
-                                          {settlementEntries
-                                            .map(
-                                              (s) =>
-                                                `${s.settledDate}: ${formatINR(s.netPaid)} (${s.paymentMode.toUpperCase()})`
-                                            )
-                                            .join(' · ')}
-                                        </span>
+                                      <div className="bg-white border border-emerald-200 rounded-md overflow-hidden">
+                                        <div className="px-3 py-2 bg-emerald-50/80 border-b border-emerald-200 flex items-center justify-between text-[11px] font-semibold text-emerald-950">
+                                          <span>
+                                            Salary Settlements for {sum.employee.fullName} ({settlementEntries.length})
+                                          </span>
+                                          <span className="font-mono text-emerald-800">
+                                            Total Settled: {formatINR(sum.totalSettled)}
+                                          </span>
+                                        </div>
+                                        <div className="overflow-x-auto">
+                                          <table className="w-full text-left border-collapse text-xs">
+                                            <thead>
+                                              <tr className="bg-slate-50 border-b border-slate-200 text-[11px] text-slate-500">
+                                                <th className="py-1.5 px-3">Settled Date</th>
+                                                <th className="py-1.5 px-3">Period</th>
+                                                <th className="py-1.5 px-3">Mode / App / UTR</th>
+                                                <th className="py-1.5 px-3">Notes</th>
+                                                <th className="py-1.5 px-3 text-right">Net Paid</th>
+                                                <th className="py-1.5 px-3 text-right">Proof &amp; Actions</th>
+                                              </tr>
+                                            </thead>
+                                            <tbody className="divide-y divide-slate-100">
+                                              {settlementEntries.map((stl) => (
+                                                <tr key={stl.id} className="hover:bg-slate-50/70">
+                                                  <td className="py-2 px-3 font-mono text-slate-700 whitespace-nowrap">
+                                                    {stl.settledDate}
+                                                  </td>
+                                                  <td className="py-2 px-3 font-mono text-slate-600 whitespace-nowrap">
+                                                    {stl.periodStart} → {stl.periodEnd}
+                                                  </td>
+                                                  <td className="py-2 px-3 text-slate-700">
+                                                    <span className="uppercase font-medium">
+                                                      {stl.paymentMode}
+                                                      {stl.paymentApp ? ` · ${stl.paymentApp}` : ''}
+                                                    </span>
+                                                    {(stl.transactionId || stl.upiId) && (
+                                                      <span className="block text-[11px] font-mono text-slate-500">
+                                                        {stl.transactionId ? `UTR: ${stl.transactionId}` : ''}
+                                                        {stl.transactionId && stl.upiId ? ' · ' : ''}
+                                                        {stl.upiId ? `UPI: ${stl.upiId}` : ''}
+                                                      </span>
+                                                    )}
+                                                  </td>
+                                                  <td className="py-2 px-3 text-slate-600">
+                                                    {stl.notes || '—'}
+                                                  </td>
+                                                  <td className="py-2 px-3 text-right font-mono font-semibold text-emerald-800 whitespace-nowrap">
+                                                    {formatINR(stl.netPaid)}
+                                                  </td>
+                                                  <td className="py-2 px-3 text-right whitespace-nowrap">
+                                                    <div className="inline-flex items-center gap-1.5">
+                                                      {stl.proofImageDataUrl && (
+                                                        <button
+                                                          type="button"
+                                                          onClick={() =>
+                                                            setProofLightbox({
+                                                              title: `${sum.employee.fullName} — Salary Settlement Proof`,
+                                                              subtitle: `${stl.settledDate} · ${sum.employee.empCode}`,
+                                                              imageDataUrl: stl.proofImageDataUrl!,
+                                                              paymentMode: stl.paymentMode,
+                                                              paymentApp: stl.paymentApp,
+                                                              transactionId: stl.transactionId,
+                                                              upiId: stl.upiId,
+                                                              amount: stl.netPaid,
+                                                              date: stl.settledDate,
+                                                            })
+                                                          }
+                                                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-slate-800 bg-slate-100 border border-slate-300 rounded hover:bg-slate-200"
+                                                        >
+                                                          <Eye className="w-3 h-3" aria-hidden="true" />
+                                                          <span>Proof</span>
+                                                        </button>
+                                                      )}
+                                                      {isAdmin && !hideSalary && (
+                                                        <button
+                                                          type="button"
+                                                          onClick={() =>
+                                                            setPendingPayrollDelete({
+                                                              kind: 'settlement',
+                                                              id: stl.id,
+                                                              title: 'Delete Wrong Salary Settlement',
+                                                              summary: `${sum.employee.fullName} (${sum.employee.empCode}) · Settled ${stl.settledDate} (${stl.periodStart} → ${stl.periodEnd})`,
+                                                              amountText: `${formatINR(stl.netPaid)} (${stl.paymentMode.toUpperCase()})`,
+                                                            })
+                                                          }
+                                                          aria-label={`Remove salary settlement on ${stl.settledDate}`}
+                                                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-red-700 bg-red-50 border border-red-200 rounded hover:bg-red-100"
+                                                        >
+                                                          <Trash2 className="w-3 h-3" aria-hidden="true" />
+                                                          <span>Delete</span>
+                                                        </button>
+                                                      )}
+                                                    </div>
+                                                  </td>
+                                                </tr>
+                                              ))}
+                                            </tbody>
+                                          </table>
+                                        </div>
                                       </div>
                                     )}
                                   </div>
@@ -3776,6 +5281,7 @@ export function AttendancePayrollView({
                 </table>
               </div>
             </div>
+            )}
           </section>
         );
       })()}
@@ -4376,10 +5882,20 @@ export function AttendancePayrollView({
       {/* Individual Employee Payment Details Modal */}
       <IndividualPaymentDetailsModal
         employeeId={indivDetailsEmpId}
-        initialPeriodStart={periodStart}
-        initialPeriodEnd={periodEnd}
+        initialPeriodStart={effectivePeriodStart || ''}
+        initialPeriodEnd={effectivePeriodEnd || ''}
+        initialPeriodMode={payrollPeriodMode}
+        initialAnchorDate={payrollAnchorDate}
+        initialYearMonth={payrollMonth}
+        initialYear={payrollYear}
         onClose={() => setIndivDetailsEmpId(null)}
         onTriggerWhatsapp={onTriggerWhatsapp}
+      />
+
+      <PayrollEntryDeleteConfirmModal
+        target={pendingPayrollDelete}
+        onCancel={() => setPendingPayrollDelete(null)}
+        onConfirm={handleConfirmPayrollDelete}
       />
 
       {/* Payment Screenshot Lightbox */}
@@ -4599,6 +6115,25 @@ export function AttendancePayrollView({
               overtimeHours: employeeCardData.overtimeHours,
               totalWagesEarnedText: formatINR(employeeCardData.totalWagesEarned),
               monthAdvancesText: formatINR(employeeCardData.monthAdvancesTotal),
+              estNetText: formatINR(
+                Math.max(0, employeeCardData.totalWagesEarned - employeeCardData.monthAdvancesTotal)
+              ),
+              advanceBreakdownSummaryText: `Taken Breakdown — Daily Food: ${formatINR(
+                employeeCardData.monthDailyFoodTotal
+              )} | Weekly Food: ${formatINR(
+                employeeCardData.monthWeeklyFoodTotal
+              )} | Cash Adv: ${formatINR(employeeCardData.monthCashAdvanceTotal)}${
+                employeeCardData.monthCustomAdvanceTotal > 0
+                  ? ` | Custom: ${formatINR(employeeCardData.monthCustomAdvanceTotal)}`
+                  : ''
+              }`,
+              monthAdvancesList: employeeCardData.monthAdvances.map((adv) => ({
+                date: adv.date,
+                category: getAdvanceCategoryLabel(adv),
+                mode: adv.paymentMode.toUpperCase(),
+                amountText: `-${formatINR(adv.amount)}`,
+                notes: adv.notes || '',
+              })),
               hideSalaryRates: hideSalary,
               days: employeeCardData.days.map((d) => ({
                 day: d.day,
@@ -4610,6 +6145,7 @@ export function AttendancePayrollView({
                   : siteStr,
                 otHours: d.overtimeHours,
                 earnedText: d.earned > 0 ? formatINR(d.earned) : '-',
+                takenText: d.advancesTakenTotal > 0 ? `-${formatINR(d.advancesTakenTotal)}` : '-',
                 notes: d.record?.notes || '',
               })),
             });

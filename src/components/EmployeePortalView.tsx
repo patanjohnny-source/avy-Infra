@@ -353,7 +353,10 @@ export function EmployeePortalView() {
               </h2>
               <p className="text-xs text-slate-500">
                 {monthCard.presentDays} Present · {monthCard.halfDays} Half-Day ·{' '}
-                {monthCard.absentDays} Absent · Month Earned {formatINR(monthCard.totalWagesEarned)}
+                {monthCard.absentDays} Absent · Month Earned {formatINR(monthCard.totalWagesEarned)} ·{' '}
+                <span className="font-semibold text-red-700">
+                  Taken {formatINR(monthCard.monthAdvancesTotal)}
+                </span>
               </p>
             </div>
             <div>
@@ -402,14 +405,24 @@ export function EmployeePortalView() {
               return (
                 <div
                   key={cell.date}
-                  className={`min-h-[70px] p-1.5 rounded border flex flex-col justify-between ${cls}`}
+                  className={`min-h-[74px] p-1.5 rounded border flex flex-col justify-between ${cls}`}
                 >
                   <div className="flex items-center justify-between text-xs font-mono font-bold">
                     <span>{cell.day}</span>
                     <span>{tag}</span>
                   </div>
-                  <div className="text-[10px] font-mono tabular-nums truncate">
-                    {cell.earned > 0 ? formatINR(cell.earned) : cell.isSunday ? 'Sun' : ''}
+                  <div className="space-y-0.5 text-[10px] font-mono tabular-nums">
+                    <div className="truncate">
+                      {cell.earned > 0 ? `+${formatINR(cell.earned)}` : cell.isSunday ? 'Sun' : ''}
+                    </div>
+                    {cell.advancesTakenTotal > 0 && (
+                      <div
+                        className="truncate font-bold text-red-700"
+                        title={`Taken: ${formatINR(cell.advancesTakenTotal)}`}
+                      >
+                        -{formatINR(cell.advancesTakenTotal)}
+                      </div>
+                    )}
                   </div>
                 </div>
               );

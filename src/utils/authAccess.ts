@@ -214,6 +214,7 @@ export type WorkspaceSectionId =
   | 'payroll'
   | 'expenses'
   | 'sitelogs'
+  | 'photo_reports'
   | 'messenger'
   | 'billing'
   | 'documents';

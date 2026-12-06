@@ -9,6 +9,9 @@ import type {
   Employee,
   EmployeeDocument,
   FlatUnit,
+  PaymentDeletionAuditLog,
+  PhotoInspectionReport,
+  PhotoReportItem,
   Project,
   RemovedEmployeeBackup,
   SettlementEntry,
@@ -45,6 +48,9 @@ export interface WorkspaceSnapshot {
   billingDocuments: BillingDocument[];
   companyDocuments: CompanyDocument[];
   teamMessages: TeamMessage[];
+  paymentDeletionLogs: PaymentDeletionAuditLog[];
+  photoReports: PhotoInspectionReport[];
+  photoReportItems: PhotoReportItem[];
 }
 
 export function getTodayIso(): string {
@@ -1492,6 +1498,9 @@ export function createSeedWorkspace(ownerId = 'local-avy-infra'): WorkspaceSnaps
   ];
 
   const removedEmployees: RemovedEmployeeBackup[] = [];
+  const paymentDeletionLogs: PaymentDeletionAuditLog[] = [];
+  const photoReports: PhotoInspectionReport[] = [];
+  const photoReportItems: PhotoReportItem[] = [];
 
   return {
     companyProfile,
@@ -1511,5 +1520,8 @@ export function createSeedWorkspace(ownerId = 'local-avy-infra'): WorkspaceSnaps
     billingDocuments,
     companyDocuments,
     teamMessages,
+    paymentDeletionLogs,
+    photoReports,
+    photoReportItems,
   };
 }

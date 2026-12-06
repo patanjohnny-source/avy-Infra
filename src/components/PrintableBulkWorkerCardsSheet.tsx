@@ -250,7 +250,7 @@ export function PrintableBulkWorkerCardsSheet({
                       {/* Monthly Attendance KPIs */}
                       <div
                         className={`grid ${
-                          showWageSummary ? 'grid-cols-6' : 'grid-cols-4'
+                          showWageSummary ? 'grid-cols-7' : 'grid-cols-4'
                         } gap-1.5 text-center`}
                       >
                         <div className="px-1.5 py-1 rounded border border-emerald-200 bg-emerald-50">
@@ -285,6 +285,14 @@ export function PrintableBulkWorkerCardsSheet({
                               </div>
                               <div className="text-[10.5px] font-mono font-bold tabular-nums text-slate-900">
                                 {formatINR(att.totalWagesEarned)}
+                              </div>
+                            </div>
+                            <div className="px-1.5 py-1 rounded border border-red-200 bg-red-50">
+                              <div className="text-[8px] font-semibold text-red-800">
+                                Taken Adv
+                              </div>
+                              <div className="text-[10.5px] font-mono font-bold tabular-nums text-red-700">
+                                -{formatINR(att.monthAdvancesTotal)}
                               </div>
                             </div>
                             <div className="px-1.5 py-1 rounded border border-slate-800 bg-slate-900 text-white">
@@ -476,8 +484,11 @@ export function PrintableBulkWorkerCardsSheet({
                             </div>
                           </div>
                           {showWageSummary && (
-                            <div className="flex items-center justify-between text-[9px] font-mono tabular-nums pt-1 border-t border-slate-200 text-slate-800">
-                              <span>Wages: {formatINR(att.totalWagesEarned)}</span>
+                            <div className="flex items-center justify-between gap-1 text-[8.5px] font-mono tabular-nums pt-1 border-t border-slate-200 text-slate-800">
+                              <span>Wage: {formatINR(att.totalWagesEarned)}</span>
+                              <span className="text-red-700 font-semibold">
+                                Taken: -{formatINR(att.monthAdvancesTotal)}
+                              </span>
                               <span className="font-bold text-emerald-800">
                                 Net: {formatINR(pay.netPayable)}
                               </span>

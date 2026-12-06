@@ -642,6 +642,8 @@ export interface EmployeeCardDayCell {
   status?: 'present' | 'half_day' | 'absent';
   overtimeHours: number;
   earned: number;
+  advancesTakenTotal: number;
+  advanceEntries: AdvanceEntry[];
   projectName: string;
   towerName: string;
 }
@@ -663,13 +665,18 @@ export interface SingleEmployeeAttendanceCard {
   overtimePayEarned: number;
   totalWagesEarned: number;
   monthAdvancesTotal: number;
+  monthDailyFoodTotal: number;
+  monthWeeklyFoodTotal: number;
+  monthCashAdvanceTotal: number;
+  monthCustomAdvanceTotal: number;
+  monthAdvances: AdvanceEntry[];
 }
 
 const WEEKDAY_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
 
 /**
  * Computes a complete monthly Attendance Card (day 1..daysInMonth + calendar offset + stats)
- * for a single employee.
+ * for a single employee, including per-day and monthly taken advance amounts.
  */
 export function computeSingleEmployeeAttendanceCard(params: {
   employee: Employee;
@@ -696,6 +703,30 @@ export function computeSingleEmployeeAttendanceCard(params: {
     }
   }
 
+  const advByDate = new Map<string, AdvanceEntry[]>();
+  const monthAdvances: AdvanceEntry[] = [];
+  let monthDailyFoodTotal = 0;
+  let monthWeeklyFoodTotal = 0;
+  let monthCashAdvanceTotal = 0;
+  let monthCustomAdvanceTotal = 0;
+
+  for (const adv of advances) {
+    if (adv.employeeId !== employee.id || !adv.date.startsWith(yearMonth)) continue;
+    monthAdvances.push(adv);
+    const list = advByDate.get(adv.date) || [];
+    list.push(adv);
+    advByDate.set(adv.date, list);
+
+    if (adv.advanceType === 'daily_food') monthDailyFoodTotal += adv.amount;
+    else if (adv.advanceType === 'weekly_food') monthWeeklyFoodTotal += adv.amount;
+    else if (adv.advanceType === 'custom') monthCustomAdvanceTotal += adv.amount;
+    else monthCashAdvanceTotal += adv.amount;
+  }
+
+  monthAdvances.sort(
+    (a, b) => b.date.localeCompare(a.date) || (b.createdAt || '').localeCompare(a.createdAt || '')
+  );
+
   let presentDays = 0;
   let halfDays = 0;
   let absentDays = 0;
@@ -710,6 +741,8 @@ export function computeSingleEmployeeAttendanceCard(params: {
     const dateStr = `${year}-${String(month).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
     const dow = dt.getDay();
     const rec = recByDate.get(dateStr);
+    const dayAdvances = advByDate.get(dateStr) || [];
+    const advancesTakenTotal = dayAdvances.reduce((sum, item) => sum + item.amount, 0);
 
     if (rec) {
       if (rec.status === 'present') presentDays += 1;
@@ -732,14 +765,15 @@ export function computeSingleEmployeeAttendanceCard(params: {
       status: rec?.status,
       overtimeHours: rec?.overtimeHours || 0,
       earned: (rec?.dailyWageEarned || 0) + (rec?.overtimePayEarned || 0),
+      advancesTakenTotal,
+      advanceEntries: dayAdvances,
       projectName: rec?.projectName || '',
       towerName: rec?.towerName || '',
     });
   }
 
-  const monthAdvancesTotal = advances
-    .filter((a) => a.employeeId === employee.id && a.date.startsWith(yearMonth))
-    .reduce((sum, a) => sum + a.amount, 0);
+  const monthAdvancesTotal =
+    monthDailyFoodTotal + monthWeeklyFoodTotal + monthCashAdvanceTotal + monthCustomAdvanceTotal;
 
   return {
     employee,
@@ -758,6 +792,11 @@ export function computeSingleEmployeeAttendanceCard(params: {
     overtimePayEarned,
     totalWagesEarned: grossWagesEarned + overtimePayEarned,
     monthAdvancesTotal,
+    monthDailyFoodTotal,
+    monthWeeklyFoodTotal,
+    monthCashAdvanceTotal,
+    monthCustomAdvanceTotal,
+    monthAdvances,
   };
 }
 

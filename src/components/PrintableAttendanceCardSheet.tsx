@@ -1,7 +1,11 @@
 import React from 'react';
 import type { CompanyProfile } from '../types/avy';
 import type { SingleEmployeeAttendanceCard } from '../utils/operations';
-import { ATTENDANCE_STATUS_LABELS, formatINR } from '../utils/payroll';
+import {
+  ATTENDANCE_STATUS_LABELS,
+  formatINR,
+  getAdvanceCategoryLabel,
+} from '../utils/payroll';
 
 interface PrintableAttendanceCardSheetProps {
   company: CompanyProfile;
@@ -126,7 +130,7 @@ export function PrintableAttendanceCardSheet({
       {/* Clear Summary Strip */}
       <section
         className={`grid grid-cols-3 ${
-          hideSalaryRates ? 'sm:grid-cols-5' : 'sm:grid-cols-6'
+          hideSalaryRates ? 'sm:grid-cols-5' : 'sm:grid-cols-7'
         } gap-2 text-center`}
       >
         <div className="p-2 rounded border border-emerald-200 bg-emerald-50">
@@ -155,16 +159,20 @@ export function PrintableAttendanceCardSheet({
             </div>
           </div>
         )}
-        <div className="p-2 rounded border border-slate-800 bg-slate-900 text-white">
-          <div className="text-[10px] text-slate-300">
-            {hideSalaryRates ? 'Month Advances' : 'Adv / Net Est.'}
-          </div>
-          <div className="text-xs font-mono font-bold text-emerald-300 mt-0.5">
-            {hideSalaryRates
-              ? formatINR(card.monthAdvancesTotal)
-              : `-${formatINR(card.monthAdvancesTotal)} | ${formatINR(estNet)}`}
+        <div className="p-2 rounded border border-red-200 bg-red-50/70">
+          <div className="text-[10px] font-semibold text-red-800">Taken (Advances)</div>
+          <div className="text-sm font-mono font-bold text-red-800 mt-0.5">
+            -{formatINR(card.monthAdvancesTotal)}
           </div>
         </div>
+        {!hideSalaryRates && (
+          <div className="p-2 rounded border border-slate-800 bg-slate-900 text-white">
+            <div className="text-[10px] text-slate-300">Est. Month Net</div>
+            <div className="text-sm font-mono font-bold text-emerald-300 mt-0.5">
+              {formatINR(estNet)}
+            </div>
+          </div>
+        )}
       </section>
 
       {/* Visual Calendar Grid (Worker-friendly P / HD / A overview) */}
@@ -207,7 +215,7 @@ export function PrintableAttendanceCardSheet({
             return (
               <div
                 key={cell.date}
-                className={`h-9 px-1 py-0.5 border rounded-sm flex flex-col justify-between ${badgeCls}`}
+                className={`min-h-[42px] px-1 py-0.5 border rounded-sm flex flex-col justify-between ${badgeCls}`}
               >
                 <div className="flex items-center justify-between text-[9px] font-mono">
                   <span className="font-semibold">{cell.day}</span>
@@ -215,7 +223,14 @@ export function PrintableAttendanceCardSheet({
                     <span className="text-[8px] font-bold">+{cell.overtimeHours}h</span>
                   )}
                 </div>
-                <div className="font-mono font-bold text-[11px] leading-none">{shortCode}</div>
+                <div className="flex items-end justify-between gap-0.5">
+                  <span className="font-mono font-bold text-[11px] leading-none">{shortCode}</span>
+                  {cell.advancesTakenTotal > 0 && (
+                    <span className="font-mono font-bold text-[8px] leading-none text-red-700">
+                      -{formatINR(cell.advancesTakenTotal)}
+                    </span>
+                  )}
+                </div>
               </div>
             );
           })}
@@ -224,7 +239,7 @@ export function PrintableAttendanceCardSheet({
 
       {/* Compact Two-Column Date-Wise Log */}
       <section className="space-y-1.5">
-        <div className="text-[11px] font-semibold text-slate-700">Date-Wise Attendance Log</div>
+        <div className="text-[11px] font-semibold text-slate-700">Date-Wise Attendance &amp; Taken Amount Log</div>
         <div className="grid grid-cols-2 gap-3">
           {[leftHalfDays, rightHalfDays].map((slice, colIdx) => (
             <table
@@ -238,6 +253,7 @@ export function PrintableAttendanceCardSheet({
                   <th className="py-1 px-1.5">In/Out</th>
                   <th className="py-1 px-1.5 text-right">OT</th>
                   {!hideSalaryRates && <th className="py-1 px-1.5 text-right">Wage</th>}
+                  <th className="py-1 px-1.5 text-right">Taken</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -272,12 +288,71 @@ export function PrintableAttendanceCardSheet({
                         {d.earned > 0 ? formatINR(d.earned) : '—'}
                       </td>
                     )}
+                    <td className="py-0.5 px-1.5 text-right font-mono font-semibold text-red-700">
+                      {d.advancesTakenTotal > 0 ? `-${formatINR(d.advancesTakenTotal)}` : '—'}
+                    </td>
                   </tr>
                 ))}
               </tbody>
             </table>
           ))}
         </div>
+      </section>
+
+      {/* Advances & Taken Amounts Breakdown */}
+      <section className="space-y-1.5 p-2.5 rounded border border-slate-200 bg-slate-50/70">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-semibold text-slate-800">
+          <span>Taken Amounts / Advances Breakdown ({card.monthLabel})</span>
+          <span className="font-mono text-red-700">
+            Total Taken: -{formatINR(card.monthAdvancesTotal)} ({card.monthAdvances.length} entr
+            {card.monthAdvances.length === 1 ? 'y' : 'ies'})
+          </span>
+        </div>
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px]">
+          <div className="px-2 py-1 bg-white border border-slate-200 rounded flex items-center justify-between">
+            <span className="text-slate-600">Daily Food</span>
+            <span className="font-mono font-semibold text-slate-900">
+              {formatINR(card.monthDailyFoodTotal)}
+            </span>
+          </div>
+          <div className="px-2 py-1 bg-white border border-slate-200 rounded flex items-center justify-between">
+            <span className="text-slate-600">Weekly Food</span>
+            <span className="font-mono font-semibold text-slate-900">
+              {formatINR(card.monthWeeklyFoodTotal)}
+            </span>
+          </div>
+          <div className="px-2 py-1 bg-white border border-slate-200 rounded flex items-center justify-between">
+            <span className="text-slate-600">Cash Advance</span>
+            <span className="font-mono font-semibold text-slate-900">
+              {formatINR(card.monthCashAdvanceTotal)}
+            </span>
+          </div>
+          <div className="px-2 py-1 bg-white border border-slate-200 rounded flex items-center justify-between">
+            <span className="text-slate-600">Custom Adv</span>
+            <span className="font-mono font-semibold text-slate-900">
+              {formatINR(card.monthCustomAdvanceTotal)}
+            </span>
+          </div>
+        </div>
+        {card.monthAdvances.length > 0 && (
+          <div className="pt-1 grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[10px]">
+            {card.monthAdvances.map((adv) => (
+              <div
+                key={adv.id}
+                className="px-2 py-1 bg-white border border-slate-200 rounded flex items-center justify-between gap-2"
+              >
+                <div className="min-w-0 truncate">
+                  <span className="font-mono text-slate-600">{adv.date}</span>{' '}
+                  <span className="font-semibold text-slate-800">{getAdvanceCategoryLabel(adv)}</span>
+                  {adv.notes ? <span className="text-slate-500"> · {adv.notes}</span> : null}
+                </div>
+                <span className="font-mono font-bold text-red-700 shrink-0">
+                  -{formatINR(adv.amount)}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
       </section>
 
       {/* Worker & Supervisor Signature Strip */}

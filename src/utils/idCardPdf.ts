@@ -597,6 +597,15 @@ export function buildEmployeeAttendanceCardPdfBlob(params: {
   overtimeHours: number;
   totalWagesEarnedText: string;
   monthAdvancesText: string;
+  estNetText?: string;
+  advanceBreakdownSummaryText?: string;
+  monthAdvancesList?: Array<{
+    date: string;
+    category: string;
+    mode: string;
+    amountText: string;
+    notes?: string;
+  }>;
   hideSalaryRates?: boolean;
   days: {
     day: number;
@@ -606,6 +615,7 @@ export function buildEmployeeAttendanceCardPdfBlob(params: {
     siteLabel: string;
     otHours: number;
     earnedText: string;
+    takenText?: string;
     notes: string;
   }[];
 }): { blob: Blob; fileName: string } {
@@ -644,15 +654,24 @@ export function buildEmployeeAttendanceCardPdfBlob(params: {
   // Monthly Summary Box
   doc.setFillColor(248, 250, 252);
   doc.setDrawColor(203, 213, 225);
-  doc.roundedRect(14, y, 182, 12, 1.5, 1.5, 'FD');
+  doc.roundedRect(14, y, 182, params.advanceBreakdownSummaryText ? 16 : 12, 1.5, 1.5, 'FD');
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(8.5);
+  doc.setFontSize(8.2);
   doc.setTextColor(15, 23, 42);
+  const netPart = !hideSalary && params.estNetText ? `   Est.Net: ${params.estNetText}` : '';
   const summaryLine = hideSalary
-    ? `P: ${params.presentDays}   HD: ${params.halfDays}   A: ${params.absentDays}   Eff Days: ${params.effectiveDays}d   OT: ${params.overtimeHours}h   Adv: ${params.monthAdvancesText}`
-    : `P: ${params.presentDays}   HD: ${params.halfDays}   A: ${params.absentDays}   Eff Days: ${params.effectiveDays}d   OT: ${params.overtimeHours}h   Wages: ${params.totalWagesEarnedText}   Adv: ${params.monthAdvancesText}`;
-  doc.text(summaryLine, 18, y + 7.5);
-  y += 16;
+    ? `P: ${params.presentDays}   HD: ${params.halfDays}   A: ${params.absentDays}   Eff Days: ${params.effectiveDays}d   OT: ${params.overtimeHours}h   Taken/Adv: ${params.monthAdvancesText}`
+    : `P: ${params.presentDays}   HD: ${params.halfDays}   A: ${params.absentDays}   Eff: ${params.effectiveDays}d   OT: ${params.overtimeHours}h   Wages: ${params.totalWagesEarnedText}   Taken: ${params.monthAdvancesText}${netPart}`;
+  doc.text(summaryLine, 18, y + 6.2);
+  if (params.advanceBreakdownSummaryText) {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.5);
+    doc.setTextColor(185, 28, 28);
+    doc.text(params.advanceBreakdownSummaryText.slice(0, 105), 18, y + 12.2);
+    y += 20;
+  } else {
+    y += 16;
+  }
 
   // Day Table Header
   doc.setFillColor(241, 245, 249);
@@ -661,20 +680,22 @@ export function buildEmployeeAttendanceCardPdfBlob(params: {
   doc.setFontSize(7.5);
   doc.setTextColor(51, 65, 85);
   doc.text('Date', 16, y + 4.4);
-  doc.text('Day', 38, y + 4.4);
-  doc.text('Status', 52, y + 4.4);
-  doc.text('Site / Tower', 76, y + 4.4);
-  doc.text('OT (h)', 135, y + 4.4, { align: 'right' });
+  doc.text('Day', 36, y + 4.4);
+  doc.text('Status', 48, y + 4.4);
+  doc.text('Site / Tower', 70, y + 4.4);
+  doc.text('OT', 118, y + 4.4, { align: 'right' });
   if (!hideSalary) {
-    doc.text('Earned', 158, y + 4.4, { align: 'right' });
+    doc.text('Earned', 138, y + 4.4, { align: 'right' });
+    doc.text('Taken', 158, y + 4.4, { align: 'right' });
     doc.text('Notes', 162, y + 4.4);
   } else {
-    doc.text('Notes', 142, y + 4.4);
+    doc.text('Taken', 138, y + 4.4, { align: 'right' });
+    doc.text('Notes', 143, y + 4.4);
   }
   y += 7.5;
 
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(7.5);
+  doc.setFontSize(7.4);
   for (const row of params.days) {
     if (y > 274) {
       doc.addPage();
@@ -683,27 +704,67 @@ export function buildEmployeeAttendanceCardPdfBlob(params: {
     doc.setTextColor(15, 23, 42);
     doc.text(row.date, 16, y + 3.4);
     doc.setTextColor(100, 116, 139);
-    doc.text(row.weekdayShort, 38, y + 3.4);
+    doc.text(row.weekdayShort, 36, y + 3.4);
 
     if (row.statusLabel === 'Present') doc.setTextColor(4, 120, 87);
     else if (row.statusLabel === 'Half Day') doc.setTextColor(180, 83, 9);
     else if (row.statusLabel === 'Absent') doc.setTextColor(185, 28, 28);
     else doc.setTextColor(148, 163, 184);
-    doc.text(row.statusLabel, 52, y + 3.4);
+    doc.text(row.statusLabel, 48, y + 3.4);
 
     doc.setTextColor(51, 65, 85);
-    doc.text((row.siteLabel || '-').slice(0, 26), 76, y + 3.4);
-    doc.text(row.otHours > 0 ? String(row.otHours) : '-', 135, y + 3.4, { align: 'right' });
+    doc.text((row.siteLabel || '-').slice(0, 22), 70, y + 3.4);
+    doc.text(row.otHours > 0 ? String(row.otHours) : '-', 118, y + 3.4, { align: 'right' });
+    const takenLabel = row.takenText && row.takenText !== '-' ? row.takenText : '-';
     if (!hideSalary) {
-      doc.text(row.earnedText, 158, y + 3.4, { align: 'right' });
-      doc.text((row.notes || '').slice(0, 18), 162, y + 3.4);
+      doc.setTextColor(15, 23, 42);
+      doc.text(row.earnedText, 138, y + 3.4, { align: 'right' });
+      doc.setTextColor(takenLabel !== '-' ? 185 : 148, takenLabel !== '-' ? 28 : 163, takenLabel !== '-' ? 28 : 184);
+      doc.text(takenLabel, 158, y + 3.4, { align: 'right' });
+      doc.setTextColor(71, 85, 105);
+      doc.text((row.notes || '').slice(0, 17), 162, y + 3.4);
     } else {
-      doc.text((row.notes || '').slice(0, 28), 142, y + 3.4);
+      doc.setTextColor(takenLabel !== '-' ? 185 : 148, takenLabel !== '-' ? 28 : 163, takenLabel !== '-' ? 28 : 184);
+      doc.text(takenLabel, 138, y + 3.4, { align: 'right' });
+      doc.setTextColor(71, 85, 105);
+      doc.text((row.notes || '').slice(0, 26), 143, y + 3.4);
     }
 
     doc.setDrawColor(241, 245, 249);
     doc.line(14, y + 4.8, 196, y + 4.8);
     y += 5.4;
+  }
+
+  if (params.monthAdvancesList && params.monthAdvancesList.length > 0) {
+    y += 5;
+    if (y > 260) {
+      doc.addPage();
+      y = 16;
+    }
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8.5);
+    doc.setTextColor(15, 23, 42);
+    doc.text(`Taken Amounts / Advances Ledger (${params.monthLabel})`, 14, y);
+    y += 4.5;
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.5);
+    for (const adv of params.monthAdvancesList) {
+      if (y > 274) {
+        doc.addPage();
+        y = 16;
+      }
+      doc.setTextColor(51, 65, 85);
+      doc.text(adv.date, 16, y + 3);
+      doc.setTextColor(15, 23, 42);
+      doc.text(adv.category.slice(0, 28), 40, y + 3);
+      doc.setTextColor(100, 116, 139);
+      doc.text(`${adv.mode}${adv.notes ? ` · ${adv.notes}` : ''}`.slice(0, 52), 92, y + 3);
+      doc.setTextColor(185, 28, 28);
+      doc.text(adv.amountText, 194, y + 3, { align: 'right' });
+      doc.setDrawColor(241, 245, 249);
+      doc.line(14, y + 4.2, 196, y + 4.2);
+      y += 4.8;
+    }
   }
 
   y += 8;

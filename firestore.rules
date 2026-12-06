@@ -543,6 +543,72 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidPaymentDeletionAuditLog(data) {
+      return data.keys().hasAll(['ownerId', 'recordType', 'recordId', 'employeeId', 'empCode', 'employeeName', 'entryDate', 'amount', 'categoryLabel', 'entrySummary', 'deletedAt', 'deletedDate', 'deletedByName', 'deletedByRole', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'recordType', 'recordId', 'employeeId', 'empCode', 'employeeName', 'entryDate', 'amount', 'paymentMode', 'categoryLabel', 'entrySummary', 'deletedAt', 'deletedDate', 'deletedByName', 'deletedByRole', 'deletedByEmail', 'createdAt', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.recordType in ['advance', 'settlement', 'attendance_wage']
+        && isValidString(data.recordId, 1, 128)
+        && isValidString(data.employeeId, 1, 128)
+        && isValidString(data.empCode, 1, 32)
+        && isValidString(data.employeeName, 1, 100)
+        && isValidDateStr(data.entryDate)
+        && data.amount is number && data.amount >= -10000000 && data.amount <= 10000000
+        && (!('paymentMode' in data) || isValidString(data.paymentMode, 0, 32))
+        && isValidString(data.categoryLabel, 1, 80)
+        && isValidString(data.entrySummary, 0, 300)
+        && isValidString(data.deletedAt, 8, 40)
+        && isValidDateStr(data.deletedDate)
+        && isValidString(data.deletedByName, 1, 100)
+        && data.deletedByRole in ['admin', 'supervisor']
+        && (!('deletedByEmail' in data) || isValidString(data.deletedByEmail, 0, 120))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPhotoInspectionReport(data) {
+      return data.keys().hasAll(['ownerId', 'reportType', 'projectId', 'projectName', 'towerId', 'towerName', 'floorLabel', 'flatNumber', 'areaName', 'activityName', 'reportDate', 'reportedAt', 'reportedByName', 'reportedByRole', 'status', 'priority', 'photoCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'reportType', 'projectId', 'projectName', 'towerId', 'towerName', 'floorLabel', 'flatNumber', 'areaName', 'activityName', 'reportDate', 'reportedAt', 'reportedByName', 'reportedByRole', 'summaryNotes', 'status', 'priority', 'photoCount', 'createdAt', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.reportType in ['curing', 'issue']
+        && isValidId(data.projectId)
+        && isValidString(data.projectName, 1, 120)
+        && isValidId(data.towerId)
+        && isValidString(data.towerName, 1, 80)
+        && isValidString(data.floorLabel, 1, 60)
+        && isValidString(data.flatNumber, 1, 32)
+        && isValidString(data.areaName, 1, 80)
+        && isValidString(data.activityName, 1, 100)
+        && isValidDateStr(data.reportDate)
+        && isValidString(data.reportedAt, 8, 40)
+        && isValidString(data.reportedByName, 1, 100)
+        && data.reportedByRole in ['admin', 'supervisor']
+        && (!('summaryNotes' in data) || isValidString(data.summaryNotes, 0, 600))
+        && data.status in ['open', 'curing_in_progress', 'completed', 'rectified']
+        && data.priority in ['low', 'medium', 'high']
+        && data.photoCount is number && data.photoCount >= 0 && data.photoCount <= 50
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPhotoReportItem(data) {
+      return data.keys().hasAll(['ownerId', 'reportId', 'sortOrder', 'originalPhotoDataUrl', 'annotatedPhotoDataUrl', 'annotationsJson', 'markerCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'reportId', 'sortOrder', 'caption', 'originalPhotoDataUrl', 'annotatedPhotoDataUrl', 'annotationsJson', 'markerCount', 'createdAt', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && isValidId(data.reportId)
+        && data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 100
+        && (!('caption' in data) || isValidString(data.caption, 0, 200))
+        && isValidString(data.originalPhotoDataUrl, 1, 400000)
+        && isValidString(data.annotatedPhotoDataUrl, 1, 440000)
+        && isValidString(data.annotationsJson, 2, 140000)
+        && data.markerCount is number && data.markerCount >= 0 && data.markerCount <= 200
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // --- Collection Rules ---
 
     match /company_profiles/{profileId} {
@@ -836,6 +902,53 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['readByIds', 'updatedAt']);
       allow delete: if isValidId(messageId) && isOwnerResource();
+    }
+
+    match /payment_deletion_logs/{logId} {
+      allow get: if isValidId(logId) && isOwnerResource();
+      allow list: if isVerified() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(logId) && isValidPaymentDeletionAuditLog(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    match /photo_reports/{reportId} {
+      allow get: if isValidId(reportId) && isOwnerResource();
+      allow list: if isVerified() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(reportId) && isValidPhotoInspectionReport(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && ownsDoc('projects', incoming().projectId)
+        && ownsDoc('towers', incoming().towerId);
+      allow update: if isVerified() && isValidId(reportId) && isValidPhotoInspectionReport(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().projectId == existing().projectId
+        && incoming().towerId == existing().towerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['reportType', 'floorLabel', 'flatNumber', 'areaName', 'activityName', 'reportDate', 'reportedAt', 'reportedByName', 'reportedByRole', 'summaryNotes', 'status', 'priority', 'photoCount', 'updatedAt']);
+      allow delete: if isValidId(reportId) && isOwnerResource();
+    }
+
+    match /photo_report_items/{itemId} {
+      allow get: if isValidId(itemId) && isOwnerResource();
+      allow list: if isVerified() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(itemId) && isValidPhotoReportItem(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && ownsDoc('photo_reports', incoming().reportId);
+      allow update: if isVerified() && isValidId(itemId) && isValidPhotoReportItem(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().reportId == existing().reportId
+        && incoming().originalPhotoDataUrl == existing().originalPhotoDataUrl
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['sortOrder', 'caption', 'annotatedPhotoDataUrl', 'annotationsJson', 'markerCount', 'updatedAt']);
+      allow delete: if isValidId(itemId) && isOwnerResource();
     }
   }
 }

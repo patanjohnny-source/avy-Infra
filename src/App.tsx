@@ -3,6 +3,7 @@ import {
   Building,
   Building2,
   CalendarCheck,
+  Camera,
   Cloud,
   FileSpreadsheet,
   FileText,
@@ -44,9 +45,10 @@ import { GlobalHeaderSearch } from './components/GlobalHeaderSearch';
 import { GoogleMapsProvider } from './components/GoogleMapsProvider';
 import { ProjectLogsReportModal } from './components/ProjectLogsReportModal';
 import { TeamMessengerView } from './components/TeamMessengerView';
+import { PhotoReportsView, type PhotoReportLaunchContext } from './components/PhotoReportsView';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { SecurityPortalRoot } from './components/security/SecurityPortalRoot';
-import type { TileZoneKey, WhatsappMessagePayload } from './types/avy';
+import type { AdvanceType, TileZoneKey, WhatsappMessagePayload } from './types/avy';
 import {
   canAccessWorkspaceSection,
   getScopedEmployees,
@@ -68,6 +70,7 @@ const SECTION_TITLES: Record<AppSection, string> = {
   payroll: 'Attendance, Monthly Register & Payroll',
   expenses: 'Project & Tower Expenses, Food & Timelines',
   sitelogs: 'Daily Site Log & Tower Progress Journal',
+  photo_reports: 'Curing & Site Issue Photo Marking Reports',
   messenger: 'Team & Site Communication Messenger',
   billing: 'Quotations, Invoices & Project Tax Organizer',
   documents: 'Documents Drive, Smart Generator & Office Suite',
@@ -103,6 +106,7 @@ function AppShell() {
   // Global modal states
   const [advanceModalOpen, setAdvanceModalOpen] = useState(false);
   const [advanceEmpId, setAdvanceEmpId] = useState<string | undefined>(undefined);
+  const [advanceDefaultType, setAdvanceDefaultType] = useState<AdvanceType | undefined>(undefined);
 
   const [assignModalOpen, setAssignModalOpen] = useState(false);
   const [assignFlatId, setAssignFlatId] = useState<string | undefined>(undefined);
@@ -122,6 +126,9 @@ function AppShell() {
   >(undefined);
   const [preselectedWorkforceEmp, setPreselectedWorkforceEmp] = useState<
     { employeeId: string; nonce: number } | undefined
+  >(undefined);
+  const [preselectedPhotoReportDraft, setPreselectedPhotoReportDraft] = useState<
+    PhotoReportLaunchContext | undefined
   >(undefined);
 
   const [locationSearch, setLocationSearch] = useState<string>(() =>
@@ -290,12 +297,14 @@ function AppShell() {
       { id: 'billing', label: 'Invoices & Quotes', icon: FileSpreadsheet },
       { id: 'documents', label: 'Docs & Letters', icon: FileText },
       { id: 'sitelogs', label: 'Daily Site Log', icon: ScrollText },
+      { id: 'photo_reports', label: 'Photo Marking', icon: Camera },
       { id: 'messenger', label: 'Team Messenger', icon: MessageSquare },
     ] as const
   ).filter((item) => canAccessWorkspaceSection(session, item.id));
 
-  const openGiveAdvance = (employeeId?: string) => {
+  const openGiveAdvance = (employeeId?: string, advanceType?: AdvanceType) => {
     setAdvanceEmpId(employeeId);
+    setAdvanceDefaultType(advanceType);
     setAdvanceModalOpen(true);
   };
 
@@ -739,6 +748,10 @@ function AppShell() {
               preselectedTarget={preselectedProjectTarget}
               onOpenAssignWork={(flatId, zoneKey) => openAssignWork({ flatId, zoneKey })}
               onOpenProjectLogsReport={openProjectLogsReport}
+              onOpenPhotoReport={(ctx) => {
+                setPreselectedPhotoReportDraft({ ...ctx, nonce: Date.now() });
+                setSection('photo_reports');
+              }}
               onTriggerWhatsapp={(p) => setWhatsappPayload(p)}
               onPreviewQrProfile={openQrScanPreview}
             />
@@ -762,7 +775,7 @@ function AppShell() {
           {section === 'payroll' && (
             <AttendancePayrollView
               preselectedEmployeeCard={preselectedAttCard}
-              onOpenGiveAdvance={(empId) => openGiveAdvance(empId)}
+              onOpenGiveAdvance={(empId, advType) => openGiveAdvance(empId, advType)}
               onTriggerWhatsapp={(p) => setWhatsappPayload(p)}
             />
           )}
@@ -783,7 +796,14 @@ function AppShell() {
           )}
 
           {section === 'sitelogs' && (
-            <DailySiteLogView onOpenProjectLogsReport={openProjectLogsReport} />
+            <DailySiteLogView
+              onOpenProjectLogsReport={openProjectLogsReport}
+              onOpenPhotoReports={() => setSection('photo_reports')}
+            />
+          )}
+
+          {section === 'photo_reports' && (
+            <PhotoReportsView initialLaunchContext={preselectedPhotoReportDraft} />
           )}
 
           {section === 'messenger' && <TeamMessengerView />}
@@ -844,6 +864,7 @@ function AppShell() {
       <GiveAdvanceModal
         isOpen={advanceModalOpen}
         preselectedEmployeeId={advanceEmpId}
+        preselectedAdvanceType={advanceDefaultType}
         onClose={() => setAdvanceModalOpen(false)}
         onTriggerWhatsapp={(p) => setWhatsappPayload(p)}
       />

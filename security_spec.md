@@ -1,14 +1,15 @@
 # AVY INFRA Firestore Security Specification
 
 ## 1. Data Invariants
-1. **Strict Workspace Ownership**: Every record in `projects`, `towers`, `flats`, `employees`, `employee_backups`, `assignments`, `attendance`, `advances`, and `settlements` has an immutable `ownerId` matching `request.auth.uid` of a verified user (`email_verified == true`).
+1. **Strict Workspace Ownership**: Every record in `projects`, `towers`, `flats`, `employees`, `employee_backups`, `assignments`, `attendance`, `advances`, `settlements`, `payment_deletion_logs`, `photo_reports`, and `photo_report_items` has an immutable `ownerId` matching `request.auth.uid` of a verified user (`email_verified == true`).
 2. **Relational Integrity**:
    - A `tower` cannot be created unless its `projectId` exists and belongs to `request.auth.uid`.
    - A `flat` cannot be created unless its `projectId` and `towerId` exist and belong to `request.auth.uid`.
    - A `workAssignment` cannot be created unless `projectId`, `towerId`, `flatId`, and `employeeId` exist and belong to `request.auth.uid`.
    - An `attendance`, `advance`, or `settlement` record cannot be created unless `employeeId` exists and belongs to `request.auth.uid`.
+   - A `photo_report` cannot be created unless its `projectId` and `towerId` exist and belong to `request.auth.uid`; a `photo_report_item` cannot be created unless its `reportId` exists in `photo_reports` and belongs to `request.auth.uid`.
    - Historical `attendance`, `advances`, `settlements`, `deployments`, and `assignments` are preserved when an employee is archived to `employee_backups` and removed from active `employees`.
-3. **Temporal Integrity**: `createdAt` and `updatedAt` are server timestamps (`request.time`) on creation; `createdAt` is immutable on update and `updatedAt == request.time`. `employee_backups` snapshots are append-once (`allow update: if false;`) and can only be deleted by the verified `ownerId` upon restore or permanent purge.
+3. **Temporal & Audit Immutability**: `createdAt` and `updatedAt` are server timestamps (`request.time`) on creation; `createdAt` is immutable on update and `updatedAt == request.time`. `employee_backups` snapshots are append-once (`allow update: if false;`), and `payment_deletion_logs` audit records are strictly append-only (`allow update: if false; allow delete: if false;`). `photo_report_items.originalPhotoDataUrl` is immutable after creation while `annotatedPhotoDataUrl` and `annotationsJson` remain editable.
 4. **PII Protection**: Employee phone numbers, Aadhar references, backup snapshots (`employee_backups`), and emergency contacts are strictly isolated to `ownerId == request.auth.uid`. No unauthenticated or cross-user read/list is permitted.
 5. **Non-PII QR Pass Isolation**: `qr_passes/{passId}` contains zero PII (no phone, email, Aadhaar, PF/ESI, emergency contacts, or wages), requires an unguessable `>= 16`-char pass ID for single-document `get`, and restricts `list` and writes to the verified `ownerId`.
 

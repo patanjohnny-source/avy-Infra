@@ -47,6 +47,9 @@ export interface CloudSeedPayload {
   billingDocuments: Array<{ id: string; data: Record<string, unknown> }>;
   companyDocuments: Array<{ id: string; data: Record<string, unknown> }>;
   teamMessages: Array<{ id: string; data: Record<string, unknown> }>;
+  paymentDeletionLogs: Array<{ id: string; data: Record<string, unknown> }>;
+  photoReports: Array<{ id: string; data: Record<string, unknown> }>;
+  photoReportItems: Array<{ id: string; data: Record<string, unknown> }>;
 }
 
 export function buildNamespacedCloudSeedPayload(
@@ -665,6 +668,79 @@ export function buildNamespacedCloudSeedPayload(
     };
   });
 
+  const paymentDeletionLogs = (source.paymentDeletionLogs || []).map((l) => ({
+    id: mapId(l.id),
+    data: stripUndefinedDeep({
+      ownerId: uid,
+      recordType: l.recordType,
+      recordId: ensureMinString(l.recordId, 1, 128, 'rec'),
+      employeeId: ensureMinString(l.employeeId, 1, 128, 'emp'),
+      empCode: ensureMinString(l.empCode, 1, 32, 'EMP'),
+      employeeName: ensureMinString(l.employeeName, 1, 100, 'Worker'),
+      entryDate: ensureMinString(l.entryDate, 8, 24, today),
+      amount: Number.isFinite(Number(l.amount)) ? Math.max(-10000000, Math.min(10000000, Number(l.amount))) : 0,
+      paymentMode: clampString(l.paymentMode, 32),
+      categoryLabel: ensureMinString(l.categoryLabel, 1, 80, 'Payment Entry'),
+      entrySummary: clampString(l.entrySummary, 300),
+      deletedAt: ensureMinString(l.deletedAt, 8, 40, new Date().toISOString()),
+      deletedDate: ensureMinString(l.deletedDate, 8, 24, today),
+      deletedByName: ensureMinString(l.deletedByName, 1, 100, 'Admin'),
+      deletedByRole: l.deletedByRole === 'supervisor' ? 'supervisor' : 'admin',
+      deletedByEmail: clampString(l.deletedByEmail, 120),
+    }),
+  }));
+
+  const validReportIds = new Set<string>();
+  const photoReports = (source.photoReports || [])
+    .filter((r) => validProjectIds.has(r.projectId) && validTowerIds.has(r.towerId))
+    .map((r) => {
+      validReportIds.add(r.id);
+      return {
+        id: mapId(r.id),
+        data: stripUndefinedDeep({
+          ownerId: uid,
+          reportType: r.reportType === 'curing' ? 'curing' : 'issue',
+          projectId: mapId(r.projectId),
+          projectName: ensureMinString(r.projectName, 1, 120, 'Project'),
+          towerId: mapId(r.towerId),
+          towerName: ensureMinString(r.towerName, 1, 80, 'Tower'),
+          floorLabel: ensureMinString(r.floorLabel, 1, 60, 'Floor'),
+          flatNumber: ensureMinString(r.flatNumber, 1, 32, 'Flat'),
+          areaName: ensureMinString(r.areaName, 1, 80, 'Area'),
+          activityName: ensureMinString(r.activityName, 1, 100, 'Activity'),
+          reportDate: ensureMinString(r.reportDate, 8, 24, today),
+          reportedAt: ensureMinString(r.reportedAt, 8, 40, new Date().toISOString()),
+          reportedByName: ensureMinString(r.reportedByName, 1, 100, 'Staff'),
+          reportedByRole: r.reportedByRole === 'supervisor' ? 'supervisor' : 'admin',
+          summaryNotes: clampString(r.summaryNotes, 600),
+          status: r.status,
+          priority: r.priority,
+          photoCount: Math.max(0, Math.min(50, Number(r.photoCount) || 0)),
+        }),
+      };
+    });
+
+  const photoReportItems = (source.photoReportItems || [])
+    .filter(
+      (item) =>
+        validReportIds.has(item.reportId) &&
+        Boolean(item.originalPhotoDataUrl) &&
+        Boolean(item.annotatedPhotoDataUrl)
+    )
+    .map((item) => ({
+      id: mapId(item.id),
+      data: stripUndefinedDeep({
+        ownerId: uid,
+        reportId: mapId(item.reportId),
+        sortOrder: Math.max(0, Math.min(100, Number(item.sortOrder) || 0)),
+        caption: clampString(item.caption, 200),
+        originalPhotoDataUrl: item.originalPhotoDataUrl.slice(0, 395000),
+        annotatedPhotoDataUrl: item.annotatedPhotoDataUrl.slice(0, 435000),
+        annotationsJson: ensureMinString(item.annotationsJson, 2, 135000, '{}'),
+        markerCount: Math.max(0, Math.min(200, Number(item.markerCount) || 0)),
+      }),
+    }));
+
   return {
     companyProfile,
     projects,
@@ -683,5 +759,8 @@ export function buildNamespacedCloudSeedPayload(
     billingDocuments,
     companyDocuments,
     teamMessages,
+    paymentDeletionLogs,
+    photoReports,
+    photoReportItems,
   };
 }
