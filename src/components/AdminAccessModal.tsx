@@ -28,6 +28,8 @@ export function AdminAccessModal({ isOpen, onClose }: AdminAccessModalProps) {
   const [adminUsername, setAdminUsername] = useState(DEFAULT_ADMIN_USERNAME);
   const [adminPassword, setAdminPassword] = useState(DEFAULT_ADMIN_PASSWORD);
   const [adminEditPin, setAdminEditPin] = useState(DEFAULT_ADMIN_EDIT_PIN);
+  const [qcUsername, setQcUsername] = useState('');
+  const [qcPassword, setQcPassword] = useState('');
   const [supCanEdit, setSupCanEdit] = useState(false);
 
   const [supTowerDrafts, setSupTowerDrafts] = useState<Record<string, string[]>>({});
@@ -40,6 +42,8 @@ export function AdminAccessModal({ isOpen, onClose }: AdminAccessModalProps) {
     setAdminUsername(companyProfile.adminUsername || DEFAULT_ADMIN_USERNAME);
     setAdminPassword(companyProfile.adminPassword || DEFAULT_ADMIN_PASSWORD);
     setAdminEditPin(companyProfile.adminEditPin || DEFAULT_ADMIN_EDIT_PIN);
+    setQcUsername(companyProfile.qcUsername || '');
+    setQcPassword(companyProfile.qcPassword || '');
     setSupCanEdit(Boolean(companyProfile.supervisorCanEditAttendance));
 
     const twrMap: Record<string, string[]> = {};
@@ -80,6 +84,8 @@ export function AdminAccessModal({ isOpen, onClose }: AdminAccessModalProps) {
         adminUsername: adminUsername.trim() || DEFAULT_ADMIN_USERNAME,
         adminPassword: adminPassword.trim() || DEFAULT_ADMIN_PASSWORD,
         adminEditPin: adminEditPin.trim() || DEFAULT_ADMIN_EDIT_PIN,
+        qcUsername: qcUsername.trim() || '',
+        qcPassword: qcPassword.trim() || '',
         supervisorCanEditAttendance: supCanEdit,
       });
 
@@ -194,6 +200,35 @@ export function AdminAccessModal({ isOpen, onClose }: AdminAccessModalProps) {
               </div>
             </div>
 
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-200">
+              <div>
+                <label htmlFor="acc-qc-user" className="block text-xs font-medium text-slate-700 mb-1">
+                  QC Shared Portal Username (Optional)
+                </label>
+                <input
+                  id="acc-qc-user"
+                  type="text"
+                  value={qcUsername}
+                  onChange={(e) => setQcUsername(e.target.value)}
+                  placeholder="e.g. qc (or use QC employee ID AVY-QCC-007)"
+                  className="w-full px-3 py-1.5 text-sm font-mono bg-white border border-slate-300 rounded-md"
+                />
+              </div>
+              <div>
+                <label htmlFor="acc-qc-pass" className="block text-xs font-medium text-slate-700 mb-1">
+                  QC Shared Portal Password / PIN
+                </label>
+                <input
+                  id="acc-qc-pass"
+                  type="text"
+                  value={qcPassword}
+                  onChange={(e) => setQcPassword(e.target.value)}
+                  placeholder="e.g. qc1234"
+                  className="w-full px-3 py-1.5 text-sm font-mono bg-white border border-slate-300 rounded-md"
+                />
+              </div>
+            </div>
+
             <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer pt-1">
               <input
                 type="checkbox"
@@ -271,7 +306,7 @@ export function AdminAccessModal({ isOpen, onClose }: AdminAccessModalProps) {
           <div className="space-y-2.5">
             <div className="flex items-center gap-2 text-xs font-semibold text-slate-800">
               <Users className="w-4 h-4 text-slate-700" aria-hidden="true" />
-              <span>Supervisor &amp; Employee Login PINs</span>
+              <span>Supervisor, QC Inspector &amp; Employee Login PINs</span>
             </div>
             <div className="border border-slate-200 rounded-md overflow-hidden">
               <table className="w-full text-left border-collapse text-xs">

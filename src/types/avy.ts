@@ -3,7 +3,8 @@ export type EmployeeRole =
   | 'Helper'
   | 'Material Shifting'
   | 'Supervisor'
-  | 'Engineer';
+  | 'Engineer'
+  | 'QC Checker';
 
 export type ZoneStatus =
   | 'not_started'
@@ -76,6 +77,8 @@ export interface CompanyProfile {
   adminUsername?: string;
   adminPassword?: string;
   adminEditPin?: string;
+  qcUsername?: string;
+  qcPassword?: string;
   supervisorCanEditAttendance?: boolean;
   customAdvanceCategories?: string[];
   customExpenseCategories?: string[];
@@ -688,7 +691,7 @@ export interface WhatsappMessagePayload {
 }
 
 export type TeamMessageChannelType = 'broadcast' | 'tower' | 'direct';
-export type TeamMessageActorRole = 'admin' | 'supervisor' | 'employee';
+export type TeamMessageActorRole = 'admin' | 'supervisor' | 'employee' | 'qc';
 
 export interface TeamMessage {
   id: string;
@@ -756,7 +759,7 @@ export interface PhotoInspectionReport {
   reportDate: string;
   reportedAt: string;
   reportedByName: string;
-  reportedByRole: 'admin' | 'supervisor';
+  reportedByRole: 'admin' | 'supervisor' | 'qc';
   summaryNotes: string;
   status: PhotoReportStatus;
   priority: PhotoReportPriority;
@@ -778,4 +781,120 @@ export interface PhotoReportItem {
   createdAt: string;
   updatedAt: string;
 }
+
+export type MachineryType =
+  | 'Tile Cutter Machine'
+  | 'Grinder'
+  | 'Spatak Machine'
+  | 'Chemical Mixer Machine'
+  | 'Other';
+
+export type SpatakSizeMm = '600' | '800' | '1200' | '1600' | '';
+export type MachineryStatus = 'allotted' | 'returned' | 'maintenance';
+
+export interface MachineryAllotment {
+  id: string;
+  ownerId: string;
+  machineCode: string;
+  machineType: MachineryType;
+  machineName: string;
+  spatakTileSizeMm?: SpatakSizeMm;
+  employeeId: string;
+  empCode: string;
+  employeeName: string;
+  employeeRole: EmployeeRole;
+  projectId: string;
+  projectName: string;
+  towerId?: string;
+  towerName?: string;
+  allottedDate: string;
+  returnedDate?: string;
+  status: MachineryStatus;
+  spatakBladesUsed: number;
+  cutterBladesUsed: number;
+  mixerRodsUsed: number;
+  mixerCarbonsUsed: number;
+  cutterCarbonsUsed: number;
+  grinderCarbonsUsed: number;
+  grinderBladesUsed: number;
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type MaterialArrivalStatus = 'pending' | 'partial' | 'reached';
+
+export type FlatTileAreaType =
+  | 'Flooring'
+  | 'Bathroom'
+  | 'Kitchen'
+  | 'Bathroom Dado'
+  | 'Utility Dado'
+  | 'Corridor'
+  | 'Custom';
+
+export interface FlatTileRequirementItem {
+  id: string;
+  areaName: FlatTileAreaType | string;
+  tileType: string;
+  tileSize: string;
+  quantityPieces: number;
+  quantityBoxes: number;
+  notes?: string;
+}
+
+export interface FlatMaterialPlan {
+  id: string;
+  ownerId: string;
+  projectId: string;
+  projectName: string;
+  towerId: string;
+  towerName: string;
+  flatId: string;
+  floorNumber: number;
+  unitNumber: string;
+  unitType: string;
+  tileItems: FlatTileRequirementItem[];
+  tilesStatus: MaterialArrivalStatus;
+  cementStatus: MaterialArrivalStatus;
+  chemicalStatus: MaterialArrivalStatus;
+  cementBagsCount: number;
+  chemicalBagsCount: number;
+  checkedByName?: string;
+  checkedDate?: string;
+  remarks?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type QcCheckStatus = 'pass' | 'issue_raised' | 'rectified';
+
+export interface QcInspectionRecord {
+  id: string;
+  ownerId: string;
+  projectId: string;
+  projectName: string;
+  towerId: string;
+  towerName: string;
+  flatId: string;
+  floorNumber: number;
+  floorLabel: string;
+  unitNumber: string;
+  zoneKey: string;
+  zoneLabel: string;
+  inspectionDate: string;
+  inspectedAt: string;
+  inspectorName: string;
+  inspectorRole: 'admin' | 'supervisor' | 'qc';
+  status: QcCheckStatus;
+  issueTitle?: string;
+  notes: string;
+  photoReportId?: string;
+  annotatedPhotoDataUrl?: string;
+  rectifiedAt?: string;
+  rectifiedByName?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 

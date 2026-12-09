@@ -10,7 +10,7 @@ import type {
   WorkAssignment,
 } from '../types/avy';
 
-export type AuthRole = 'admin' | 'supervisor' | 'employee';
+export type AuthRole = 'admin' | 'supervisor' | 'employee' | 'qc';
 
 export interface WorkspaceSession {
   role: AuthRole;
@@ -82,13 +82,20 @@ export function authenticateWorkspaceUser(params: {
       error:
         role === 'admin'
           ? 'Enter your Admin username or HR email.'
-          : 'Enter your Employee ID (e.g. AVY-SUP-005) or registered mobile number.',
+          : role === 'qc'
+            ? 'Enter QC Inspector ID (e.g. AVY-QCC-007), mobile number, or QC username.'
+            : 'Enter your Employee ID (e.g. AVY-SUP-005) or registered mobile number.',
     };
   }
   if (!cleanSecret) {
     return {
       ok: false,
-      error: role === 'admin' ? 'Enter the Admin password.' : 'Enter your 4-digit login PIN.',
+      error:
+        role === 'admin'
+          ? 'Enter the Admin password.'
+          : role === 'qc'
+            ? 'Enter your QC login PIN or password.'
+            : 'Enter your 4-digit login PIN.',
     };
   }
 
@@ -116,6 +123,25 @@ export function authenticateWorkspaceUser(params: {
         loginAt: nowIso,
       },
     };
+  }
+
+  if (role === 'qc' && companyProfile.qcUsername?.trim()) {
+    const qcUser = companyProfile.qcUsername.trim().toLowerCase();
+    const qcPass = (companyProfile.qcPassword || DEFAULT_USER_PIN).trim();
+    if (cleanId.toLowerCase() === qcUser) {
+      if (cleanSecret !== qcPass) {
+        return { ok: false, error: 'Incorrect QC Inspector password.' };
+      }
+      return {
+        ok: true,
+        session: {
+          role: 'qc',
+          displayName: 'QC Inspector',
+          assignedTowerIds: [],
+          loginAt: nowIso,
+        },
+      };
+    }
   }
 
   const idLower = cleanId.toLowerCase();
@@ -177,6 +203,38 @@ export function authenticateWorkspaceUser(params: {
     };
   }
 
+  if (role === 'qc') {
+    const hasQcAccess =
+      matchedEmp.role === 'QC Checker' ||
+      matchedEmp.role === 'Engineer' ||
+      matchedEmp.role === 'Supervisor';
+    if (!hasQcAccess) {
+      return {
+        ok: false,
+        error: `${matchedEmp.fullName} is a ${matchedEmp.role}. Ask Admin to assign QC Checker role or use QC credentials.`,
+      };
+    }
+    if (cleanSecret !== resolveEmployeeLoginPin(matchedEmp)) {
+      return { ok: false, error: 'Incorrect QC Checker PIN.' };
+    }
+    const validIds = new Set(towers.map((t) => t.id));
+    const qcTowerIds =
+      Array.isArray(matchedEmp.assignedTowerIds) && matchedEmp.assignedTowerIds.length > 0
+        ? matchedEmp.assignedTowerIds.filter((id) => validIds.has(id))
+        : [];
+    return {
+      ok: true,
+      session: {
+        role: 'qc',
+        displayName: matchedEmp.fullName,
+        employeeId: matchedEmp.id,
+        empCode: matchedEmp.empCode,
+        assignedTowerIds: qcTowerIds,
+        loginAt: nowIso,
+      },
+    };
+  }
+
   // Employee login
   if (cleanSecret !== resolveEmployeeLoginPin(matchedEmp)) {
     return { ok: false, error: 'Incorrect Employee PIN.' };
@@ -207,19 +265,31 @@ export function isEmployeeSession(session: WorkspaceSession | null): boolean {
   return session?.role === 'employee';
 }
 
+export function isQcSession(session: WorkspaceSession | null): boolean {
+  return session?.role === 'qc';
+}
+
 export type WorkspaceSectionId =
   | 'overview'
   | 'projects'
   | 'workforce'
+  | 'machinery'
   | 'payroll'
   | 'expenses'
   | 'sitelogs'
+  | 'qc_checking'
   | 'photo_reports'
   | 'messenger'
   | 'billing'
   | 'documents';
 
 const SUPERVISOR_BLOCKED_SECTIONS = new Set<WorkspaceSectionId>(['billing', 'documents']);
+const QC_ALLOWED_SECTIONS = new Set<WorkspaceSectionId>([
+  'overview',
+  'qc_checking',
+  'projects',
+  'photo_reports',
+]);
 
 export function canAccessWorkspaceSection(
   session: WorkspaceSession | null,
@@ -229,6 +299,9 @@ export function canAccessWorkspaceSection(
   if (session.role === 'admin') return true;
   if (session.role === 'supervisor') {
     return !SUPERVISOR_BLOCKED_SECTIONS.has(section);
+  }
+  if (session.role === 'qc') {
+    return QC_ALLOWED_SECTIONS.has(section);
   }
   return false;
 }
@@ -240,6 +313,10 @@ export function canViewEmployeeFixedSalary(session: WorkspaceSession | null): bo
 export function canAccessTower(session: WorkspaceSession | null, towerId?: string): boolean {
   if (!session) return false;
   if (session.role === 'admin') return true;
+  if (session.role === 'qc') {
+    if (session.assignedTowerIds.length === 0) return true;
+    return Boolean(towerId && session.assignedTowerIds.includes(towerId));
+  }
   if (session.role === 'supervisor') {
     return Boolean(towerId && session.assignedTowerIds.includes(towerId));
   }
@@ -249,6 +326,11 @@ export function canAccessTower(session: WorkspaceSession | null, towerId?: strin
 export function getScopedTowers(session: WorkspaceSession | null, towers: Tower[]): Tower[] {
   if (!session) return [];
   if (session.role === 'admin') return towers;
+  if (session.role === 'qc') {
+    if (session.assignedTowerIds.length === 0) return towers;
+    const allowed = new Set(session.assignedTowerIds);
+    return towers.filter((t) => allowed.has(t.id));
+  }
   if (session.role === 'supervisor') {
     const allowed = new Set(session.assignedTowerIds);
     return towers.filter((t) => allowed.has(t.id));
@@ -263,7 +345,8 @@ export function getScopedProjects(
 ): Project[] {
   if (!session) return [];
   if (session.role === 'admin') return projects;
-  if (session.role === 'supervisor') {
+  if (session.role === 'qc' && session.assignedTowerIds.length === 0) return projects;
+  if (session.role === 'supervisor' || session.role === 'qc') {
     const scopedTowers = getScopedTowers(session, towers);
     const projectIds = new Set(scopedTowers.map((t) => t.projectId));
     return projects.filter((p) => projectIds.has(p.id));
@@ -282,8 +365,8 @@ export function getScopedEmployees(session: WorkspaceSession | null, employees: 
         (session.employeeId && e.id === session.employeeId)
     );
   }
-  if (session.role === 'employee') {
-    return employees.filter((e) => e.id === session.employeeId);
+  if (session.role === 'employee' || session.role === 'qc') {
+    return session.employeeId ? employees.filter((e) => e.id === session.employeeId) : [];
   }
   return [];
 }
@@ -291,6 +374,11 @@ export function getScopedEmployees(session: WorkspaceSession | null, employees: 
 export function getScopedFlats(session: WorkspaceSession | null, flats: FlatUnit[]): FlatUnit[] {
   if (!session) return [];
   if (session.role === 'admin') return flats;
+  if (session.role === 'qc') {
+    if (session.assignedTowerIds.length === 0) return flats;
+    const allowed = new Set(session.assignedTowerIds);
+    return flats.filter((f) => allowed.has(f.towerId));
+  }
   if (session.role === 'supervisor') {
     const allowed = new Set(session.assignedTowerIds);
     return flats.filter((f) => allowed.has(f.towerId));
@@ -401,13 +489,13 @@ export function evaluateAttendanceMutation(params: {
   const { session, existingRecord, companyProfile, isExplicitEdit, adminPinInput, editReason } =
     params;
 
-  if (!session || session.role === 'employee') {
+  if (!session || session.role === 'employee' || session.role === 'qc') {
     return {
       allowed: false,
       locked: true,
       requiresAdminPin: false,
       mode: 'blocked',
-      reason: 'Employee accounts have read-only access and cannot mark or edit attendance.',
+      reason: 'Attendance can only be marked or edited by Admin or Site Supervisor.',
     };
   }
 

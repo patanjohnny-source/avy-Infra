@@ -16,6 +16,7 @@ const ROLE_PREFIX: Record<EmployeeRole, string> = {
   'Material Shifting': 'MSH',
   Supervisor: 'SUP',
   Engineer: 'ENG',
+  'QC Checker': 'QCC',
 };
 
 export const ADVANCE_TYPE_LABELS: Record<AdvanceType, string> = {

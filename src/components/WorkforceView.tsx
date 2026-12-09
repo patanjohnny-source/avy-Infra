@@ -76,6 +76,7 @@ const ROLES: EmployeeRole[] = [
   'Material Shifting',
   'Supervisor',
   'Engineer',
+  'QC Checker',
 ];
 
 const BLOOD_GROUPS = ['', 'A+', 'A-', 'B+', 'B-', 'O+', 'O-', 'AB+', 'AB-'];

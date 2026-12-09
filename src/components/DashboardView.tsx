@@ -82,9 +82,11 @@ export type AppSection =
   | 'overview'
   | 'projects'
   | 'workforce'
+  | 'machinery'
   | 'payroll'
   | 'expenses'
   | 'sitelogs'
+  | 'qc_checking'
   | 'photo_reports'
   | 'messenger'
   | 'billing'
@@ -438,6 +440,14 @@ export function DashboardView({
           >
             <ReceiptIndianRupee className="w-4 h-4 text-orange-700" aria-hidden="true" />
             <span>Expenses &amp; Timelines</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('machinery')}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap"
+          >
+            <Wrench className="w-4 h-4 text-orange-700" aria-hidden="true" />
+            <span>Machinery &amp; Stock</span>
           </button>
           <button
             type="button"

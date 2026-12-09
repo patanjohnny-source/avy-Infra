@@ -10,6 +10,7 @@ import {
   MapPin,
   MessageSquare,
   Mic,
+  PackageCheck,
   Pencil,
   Phone,
   Plus,
@@ -96,7 +97,9 @@ import { ProjectLocationAutocomplete } from './ProjectLocationAutocomplete';
 import { ProjectSitesCompletionMap } from './ProjectSitesCompletionMap';
 import { ProjectSitesMapModal } from './ProjectSitesMapModal';
 import { CustomQrStudioModal } from './CustomQrStudioModal';
+import { FlatMaterialsModal } from './FlatMaterialsModal';
 import type { PhotoReportLaunchContext } from './PhotoReportsView';
+import { evaluateFlatPreWorkReadiness } from '../utils/flatMaterials';
 
 interface ProjectsFlatsViewProps {
   preselectedTarget?: {
@@ -133,6 +136,7 @@ export function ProjectsFlatsView({
     attendance: rawAttendance,
     advances: rawAdvances,
     expenses: rawExpenses,
+    flatMaterialPlans = [],
     addProject,
     updateProject,
     addTowerWithUnits,
@@ -199,6 +203,12 @@ export function ProjectsFlatsView({
   const [showWorkReportPreview, setShowWorkReportPreview] = useState(false);
   const [showSiteMapModal, setShowSiteMapModal] = useState(false);
   const [showQrStudioModal, setShowQrStudioModal] = useState(false);
+  const [materialsModalFlatId, setMaterialsModalFlatId] = useState<string | null>(null);
+
+  const flatMaterialsMap = useMemo(
+    () => new Map((flatMaterialPlans || []).map((p) => [p.flatId, p])),
+    [flatMaterialPlans]
+  );
 
   // Per-flat custom room/area controls
   const [showAddFlatZone, setShowAddFlatZone] = useState(false);
@@ -2518,6 +2528,8 @@ export function ProjectsFlatsView({
                 const prog = calculateFlatProgress(flat, zoneCatalog);
                 const isSelected = flat.id === selectedFlat?.id;
                 const isCommon = isFloorCommonUnit(flat);
+                const matPlan = flatMaterialsMap.get(flat.id);
+                const matReady = matPlan ? evaluateFlatPreWorkReadiness(matPlan) : null;
                 return (
                   <button
                     key={flat.id}
@@ -2536,9 +2548,22 @@ export function ProjectsFlatsView({
                       <span className="text-sm font-mono font-semibold tabular-nums text-slate-900 truncate">
                         {flat.unitNumber}
                       </span>
-                      <span className="text-xs font-mono tabular-nums text-slate-600 shrink-0">
-                        {prog.percentComplete}%
-                      </span>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {matReady && (
+                          <span
+                            className={`px-1 py-0 text-[9px] font-mono font-bold rounded border ${
+                              matReady.isAllReached
+                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                : 'bg-amber-50 text-amber-800 border-amber-200'
+                            }`}
+                          >
+                            {matReady.isAllReached ? 'MAT OK' : 'MAT WAIT'}
+                          </span>
+                        )}
+                        <span className="text-xs font-mono tabular-nums text-slate-600">
+                          {prog.percentComplete}%
+                        </span>
+                      </div>
                     </div>
                     <div className="text-xs text-slate-500 mt-0.5 truncate flex items-center gap-1">
                       {isCommon && (
@@ -2668,6 +2693,15 @@ export function ProjectsFlatsView({
                           <span>Mark Curing / Issue Photo</span>
                         </button>
                       )}
+                      <button
+                        type="button"
+                        data-testid="open-flat-materials-btn"
+                        onClick={() => setMaterialsModalFlatId(selectedFlat.id)}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-900 bg-emerald-50 border border-emerald-300 rounded-md hover:bg-emerald-100 whitespace-nowrap"
+                      >
+                        <PackageCheck className="w-3.5 h-3.5 text-emerald-700" aria-hidden="true" />
+                        <span>Tiles &amp; Material Check</span>
+                      </button>
                       <button
                         type="button"
                         onClick={() => onOpenAssignWork(selectedFlat.id)}
@@ -5812,6 +5846,12 @@ export function ProjectsFlatsView({
           </div>
         </div>
       )}
+
+      <FlatMaterialsModal
+        isOpen={Boolean(materialsModalFlatId)}
+        flat={flats.find((f) => f.id === materialsModalFlatId) || null}
+        onClose={() => setMaterialsModalFlatId(null)}
+      />
     </div>
   );
 }

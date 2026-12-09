@@ -50,6 +50,9 @@ export interface CloudSeedPayload {
   paymentDeletionLogs: Array<{ id: string; data: Record<string, unknown> }>;
   photoReports: Array<{ id: string; data: Record<string, unknown> }>;
   photoReportItems: Array<{ id: string; data: Record<string, unknown> }>;
+  machineryAllotments: Array<{ id: string; data: Record<string, unknown> }>;
+  flatMaterialPlans: Array<{ id: string; data: Record<string, unknown> }>;
+  qcInspections: Array<{ id: string; data: Record<string, unknown> }>;
 }
 
 export function buildNamespacedCloudSeedPayload(
@@ -98,6 +101,8 @@ export function buildNamespacedCloudSeedPayload(
       adminUsername: clampString(cp?.adminUsername || defaults.adminUsername, 60),
       adminPassword: clampString(cp?.adminPassword || defaults.adminPassword, 80),
       adminEditPin: clampString(cp?.adminEditPin || defaults.adminEditPin, 24),
+      ...(cp?.qcUsername ? { qcUsername: clampString(cp.qcUsername, 60) } : {}),
+      ...(cp?.qcPassword ? { qcPassword: clampString(cp.qcPassword, 80) } : {}),
       supervisorCanEditAttendance: Boolean(cp?.supervisorCanEditAttendance),
       customAdvanceCategories: Array.isArray(cp?.customAdvanceCategories)
         ? cp.customAdvanceCategories.map((c) => clampString(c, 60)).filter(Boolean).slice(0, 30)
@@ -711,7 +716,10 @@ export function buildNamespacedCloudSeedPayload(
           reportDate: ensureMinString(r.reportDate, 8, 24, today),
           reportedAt: ensureMinString(r.reportedAt, 8, 40, new Date().toISOString()),
           reportedByName: ensureMinString(r.reportedByName, 1, 100, 'Staff'),
-          reportedByRole: r.reportedByRole === 'supervisor' ? 'supervisor' : 'admin',
+          reportedByRole:
+            r.reportedByRole === 'supervisor' || r.reportedByRole === 'qc'
+              ? r.reportedByRole
+              : 'admin',
           summaryNotes: clampString(r.summaryNotes, 600),
           status: r.status,
           priority: r.priority,
@@ -741,6 +749,98 @@ export function buildNamespacedCloudSeedPayload(
       }),
     }));
 
+  const machineryAllotments = (source.machineryAllotments || [])
+    .filter((m) => validEmployeeIds.has(m.employeeId) && validProjectIds.has(m.projectId))
+    .map((m) => {
+      const mappedTowerId = m.towerId && validTowerIds.has(m.towerId) ? mapId(m.towerId) : '';
+      return {
+        id: mapId(m.id),
+        data: stripUndefinedDeep({
+          ownerId: uid,
+          machineCode: ensureMinString(m.machineCode, 1, 40, 'AVY-MCH-001'),
+          machineType: m.machineType,
+          machineName: ensureMinString(m.machineName, 1, 120, 'Site Machine'),
+          spatakTileSizeMm: clampString(m.spatakTileSizeMm, 16),
+          employeeId: mapId(m.employeeId),
+          empCode: ensureMinString(m.empCode, 1, 32, 'EMP'),
+          employeeName: ensureMinString(m.employeeName, 1, 100, 'Worker'),
+          employeeRole: m.employeeRole,
+          projectId: mapId(m.projectId),
+          projectName: ensureMinString(m.projectName, 1, 120, 'Project'),
+          towerId: mappedTowerId,
+          towerName: mappedTowerId ? clampString(m.towerName, 80) : '',
+          allottedDate: ensureMinString(m.allottedDate, 8, 24, today),
+          returnedDate: clampString(m.returnedDate, 24),
+          status: m.status,
+          spatakBladesUsed: Math.max(0, Math.min(5000, Math.round(Number(m.spatakBladesUsed) || 0))),
+          cutterBladesUsed: Math.max(0, Math.min(5000, Math.round(Number(m.cutterBladesUsed) || 0))),
+          mixerRodsUsed: Math.max(0, Math.min(5000, Math.round(Number(m.mixerRodsUsed) || 0))),
+          mixerCarbonsUsed: Math.max(0, Math.min(5000, Math.round(Number(m.mixerCarbonsUsed) || 0))),
+          cutterCarbonsUsed: Math.max(0, Math.min(5000, Math.round(Number(m.cutterCarbonsUsed) || 0))),
+          grinderCarbonsUsed: Math.max(0, Math.min(5000, Math.round(Number(m.grinderCarbonsUsed) || 0))),
+          grinderBladesUsed: Math.max(0, Math.min(5000, Math.round(Number(m.grinderBladesUsed) || 0))),
+          notes: clampString(m.notes, 400),
+        }),
+      };
+    });
+
+  const flatMaterialPlans = (source.flatMaterialPlans || [])
+    .filter((p) => validProjectIds.has(p.projectId) && validTowerIds.has(p.towerId) && validFlatIds.has(p.flatId))
+    .map((p) => ({
+      id: mapId(p.id),
+      data: stripUndefinedDeep({
+        ownerId: uid,
+        projectId: mapId(p.projectId),
+        projectName: ensureMinString(p.projectName, 1, 120, 'Project'),
+        towerId: mapId(p.towerId),
+        towerName: ensureMinString(p.towerName, 1, 80, 'Tower'),
+        flatId: mapId(p.flatId),
+        floorNumber: Math.min(150, Math.max(-10, Number(p.floorNumber) || 0)),
+        unitNumber: ensureMinString(p.unitNumber, 1, 24, 'Unit'),
+        unitType: ensureMinString(p.unitType, 1, 40, '3 BHK'),
+        tileItems: stripUndefinedDeep(Array.isArray(p.tileItems) ? p.tileItems.slice(0, 30) : []),
+        tilesStatus: p.tilesStatus,
+        cementStatus: p.cementStatus,
+        chemicalStatus: p.chemicalStatus,
+        cementBagsCount: Math.max(0, Math.min(10000, Math.round(Number(p.cementBagsCount) || 0))),
+        chemicalBagsCount: Math.max(0, Math.min(10000, Math.round(Number(p.chemicalBagsCount) || 0))),
+        checkedByName: clampString(p.checkedByName, 100),
+        checkedDate: clampString(p.checkedDate, 24),
+        remarks: clampString(p.remarks, 400),
+      }),
+    }));
+
+  const qcInspections = (source.qcInspections || [])
+    .filter((q) => validProjectIds.has(q.projectId) && validTowerIds.has(q.towerId) && validFlatIds.has(q.flatId))
+    .map((q) => ({
+      id: mapId(q.id),
+      data: stripUndefinedDeep({
+        ownerId: uid,
+        projectId: mapId(q.projectId),
+        projectName: ensureMinString(q.projectName, 1, 120, 'Project'),
+        towerId: mapId(q.towerId),
+        towerName: ensureMinString(q.towerName, 1, 80, 'Tower'),
+        flatId: mapId(q.flatId),
+        floorNumber: Math.min(150, Math.max(-10, Number(q.floorNumber) || 0)),
+        floorLabel: ensureMinString(q.floorLabel, 1, 60, 'Floor'),
+        unitNumber: ensureMinString(q.unitNumber, 1, 24, 'Unit'),
+        zoneKey: ensureMinString(q.zoneKey, 1, 60, 'zone'),
+        zoneLabel: ensureMinString(q.zoneLabel, 1, 80, 'Zone'),
+        inspectionDate: ensureMinString(q.inspectionDate, 8, 24, today),
+        inspectedAt: ensureMinString(q.inspectedAt, 8, 40, new Date().toISOString()),
+        inspectorName: ensureMinString(q.inspectorName, 1, 100, 'QC Inspector'),
+        inspectorRole:
+          q.inspectorRole === 'supervisor' || q.inspectorRole === 'qc' ? q.inspectorRole : 'admin',
+        status: q.status,
+        issueTitle: clampString(q.issueTitle, 140),
+        notes: clampString(q.notes, 600),
+        photoReportId: q.photoReportId && validReportIds.has(q.photoReportId) ? mapId(q.photoReportId) : '',
+        annotatedPhotoDataUrl: (q.annotatedPhotoDataUrl || '').slice(0, 435000),
+        rectifiedAt: clampString(q.rectifiedAt, 40),
+        rectifiedByName: clampString(q.rectifiedByName, 100),
+      }),
+    }));
+
   return {
     companyProfile,
     projects,
@@ -762,5 +862,8 @@ export function buildNamespacedCloudSeedPayload(
     paymentDeletionLogs,
     photoReports,
     photoReportItems,
+    machineryAllotments,
+    flatMaterialPlans,
+    qcInspections,
   };
 }

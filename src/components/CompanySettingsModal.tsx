@@ -2,19 +2,33 @@ import React, { useEffect, useState } from 'react';
 import {
   Building,
   CheckCircle2,
+  Cloud,
+  Copy,
+  Database,
+  Download,
   ImagePlus,
   Lock,
   Moon,
+  RefreshCw,
+  Server,
   Settings,
   Sun,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { useTheme } from '../context/ThemeContext';
+import { FIRESTORE_PRICING_URL, extractReadableSyncError } from '../lib/firebase';
 import { compressBoundedScreenshotDataUrl, compressImageToDataUrl } from '../utils/idCardPdf';
 import { DEFAULT_WEEKLY_EXPENSE_BUDGET } from '../utils/operations';
 import { formatINR } from '../utils/payroll';
+import {
+  type HostingerSyncAuditEntry,
+  type StorageModePreference,
+  buildHostingerEnvSnippet,
+  fetchHostingerSyncAudit,
+} from '../utils/hostingerSync';
 
 interface CompanySettingsModalProps {
   isOpen: boolean;
@@ -42,7 +56,30 @@ export function CompanySettingsModal({
   onClose,
   canEditCompany = true,
 }: CompanySettingsModalProps) {
-  const { companyProfile, updateCompanyProfile } = useStore();
+  const {
+    companyProfile,
+    updateCompanyProfile,
+    user,
+    googleSignedIn,
+    effectiveBackend,
+    dbStatus,
+    dbToken,
+    mysqlSyncing,
+    mysqlVersion,
+    mysqlLastSavedAt,
+    storagePreference,
+    setStoragePreference,
+    refreshDbStatus,
+    refreshFromHostingerMySql,
+    syncHostingerToGoogleCloud,
+    importGoogleCloudToHostingerMySql,
+    signInWithGoogle,
+    signOutUser,
+    syncError,
+    firestoreQuotaExceeded,
+    firestoreUpgradeUrl,
+    retryCloudSync,
+  } = useStore();
   const { isDark, setTheme, toggleTheme } = useTheme();
 
   const [companyName, setCompanyName] = useState('');
@@ -64,6 +101,11 @@ export function CompanySettingsModal({
   const [error, setError] = useState('');
   const [savedBanner, setSavedBanner] = useState('');
   const [saving, setSaving] = useState(false);
+  const [syncActionBusy, setSyncActionBusy] = useState(false);
+  const [syncNotice, setSyncNotice] = useState('');
+  const [syncErrNotice, setSyncErrNotice] = useState('');
+  const [envCopied, setEnvCopied] = useState(false);
+  const [auditEntries, setAuditEntries] = useState<HostingerSyncAuditEntry[]>([]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -97,9 +139,90 @@ export function CompanySettingsModal({
     );
     setError('');
     setSavedBanner('');
-  }, [isOpen, companyProfile]);
+    setSyncNotice('');
+    setSyncErrNotice('');
+    setEnvCopied(false);
+
+    if (canEditCompany && dbToken && dbStatus?.connected) {
+      void fetchHostingerSyncAudit(dbToken).then((entries) => {
+        setAuditEntries(entries.slice(0, 6));
+      });
+    } else {
+      setAuditEntries([]);
+    }
+  }, [isOpen, companyProfile, canEditCompany, dbToken, dbStatus?.connected]);
 
   if (!isOpen) return null;
+
+  const handleRefreshDb = async () => {
+    setSyncActionBusy(true);
+    setSyncNotice('');
+    setSyncErrNotice('');
+    try {
+      const next = await refreshDbStatus();
+      if (next?.connected) {
+        if (dbToken) {
+          await refreshFromHostingerMySql();
+          const entries = await fetchHostingerSyncAudit(dbToken);
+          setAuditEntries(entries.slice(0, 6));
+        }
+        setSyncNotice(`Connected to Hostinger MySQL database "${next.database}".`);
+      } else {
+        setSyncNotice('Hostinger MySQL credentials are not configured on this server yet.');
+      }
+    } catch (err) {
+      setSyncErrNotice(err instanceof Error ? err.message : 'Failed to refresh database.');
+    } finally {
+      setSyncActionBusy(false);
+    }
+  };
+
+  const handleCopyHostingerEnv = async () => {
+    const snippet = buildHostingerEnvSnippet({
+      host: dbStatus?.host || 'localhost',
+      port: String(dbStatus?.port || 3306),
+      database: dbStatus?.database || 'u123456789_avyinfra',
+    });
+    try {
+      await navigator.clipboard.writeText(snippet);
+      setEnvCopied(true);
+      setTimeout(() => setEnvCopied(false), 2000);
+    } catch {
+      setSyncErrNotice('Copy failed. Please copy the MySQL variables from .env.example.');
+    }
+  };
+
+  const handleBackupToGoogle = async () => {
+    setSyncActionBusy(true);
+    setSyncNotice('');
+    setSyncErrNotice('');
+    try {
+      await syncHostingerToGoogleCloud();
+      setSyncNotice('Workspace backed up to your Google Cloud account.');
+    } catch (err) {
+      setSyncErrNotice(extractReadableSyncError(err));
+    } finally {
+      setSyncActionBusy(false);
+    }
+  };
+
+  const handleImportFromGoogle = async () => {
+    setSyncActionBusy(true);
+    setSyncNotice('');
+    setSyncErrNotice('');
+    try {
+      await importGoogleCloudToHostingerMySql();
+      setSyncNotice('Pulled data from Google Cloud into the active workspace.');
+      if (dbToken && dbStatus?.connected) {
+        const entries = await fetchHostingerSyncAudit(dbToken);
+        setAuditEntries(entries.slice(0, 6));
+      }
+    } catch (err) {
+      setSyncErrNotice(extractReadableSyncError(err));
+    } finally {
+      setSyncActionBusy(false);
+    }
+  };
 
   const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -313,6 +436,273 @@ export function CompanySettingsModal({
                 <span>Dark Mode</span>
               </button>
             </div>
+          </div>
+
+          {/* Hostinger Live MySQL & Google Sync */}
+          <div
+            data-testid="database-sync-panel"
+            className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-3"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="space-y-0.5">
+                <div className="flex items-center gap-2">
+                  <Database className="w-4 h-4 text-orange-700" aria-hidden="true" />
+                  <h3 className="text-xs font-semibold text-slate-900">
+                    Hostinger MySQL Live Database &amp; Google Sync
+                  </h3>
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Primary storage runs on Hostinger MySQL when configured, with optional Google Sign-In and 2-way Google Cloud backup.
+                </p>
+              </div>
+              <span className="text-[11px] font-mono font-semibold text-slate-800 px-2 py-0.5 bg-white border border-slate-300 rounded">
+                {effectiveBackend === 'hostinger_mysql'
+                  ? 'Active: Hostinger MySQL'
+                  : effectiveBackend === 'google_cloud'
+                    ? 'Active: Google Cloud'
+                    : 'Active: Local Device'}
+              </span>
+            </div>
+
+            {syncNotice && (
+              <div className="p-2.5 text-xs font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 rounded">
+                {syncNotice}
+              </div>
+            )}
+            {syncErrNotice && (
+              <div className="p-2.5 text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded">
+                {syncErrNotice}
+              </div>
+            )}
+            {firestoreQuotaExceeded ? (
+              <div
+                role="alert"
+                data-testid="settings-firestore-quota-alert"
+                className="p-3 text-xs text-amber-950 bg-amber-50 border border-amber-300 rounded-md space-y-2"
+              >
+                <div className="font-semibold">
+                  Firebase Daily Quota Limit Reached
+                </div>
+                <p className="text-[11px] leading-relaxed text-amber-900">
+                  {syncError ||
+                    'Daily free-tier Firestore quota is exceeded. Your app automatically switched to safe Local / Hostinger storage so work continues without errors.'}
+                </p>
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    data-testid="settings-retry-google-sync"
+                    onClick={retryCloudSync}
+                    className="px-2.5 py-1 text-[11px] font-semibold text-amber-950 bg-white border border-amber-400 rounded hover:bg-amber-100"
+                  >
+                    Retry Google Sync
+                  </button>
+                  <a
+                    href={FIRESTORE_PRICING_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-2.5 py-1 text-[11px] font-medium text-amber-950 bg-amber-100 border border-amber-300 rounded hover:bg-amber-200"
+                  >
+                    Spark Plan &amp; Quota
+                  </a>
+                  <a
+                    href={firestoreUpgradeUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-2.5 py-1 text-[11px] font-semibold text-white bg-orange-700 rounded hover:bg-orange-800"
+                  >
+                    Upgrade Firebase Database
+                  </a>
+                </div>
+              </div>
+            ) : (
+              syncError && (
+                <div className="p-2.5 text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded">
+                  {syncError}
+                </div>
+              )
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+              <div className="p-2.5 bg-white border border-slate-200 rounded-md space-y-1">
+                <div className="flex items-center gap-1.5 font-semibold text-slate-900">
+                  <Server className="w-3.5 h-3.5 text-orange-700" aria-hidden="true" />
+                  <span>Hostinger MySQL Server</span>
+                </div>
+                {dbStatus?.connected ? (
+                  <div className="text-[11px] text-slate-600 space-y-0.5 font-mono">
+                    <div>
+                      DB: {dbStatus.database} ({dbStatus.host}:{dbStatus.port})
+                    </div>
+                    <div>
+                      Rev v{Math.max(mysqlVersion, dbStatus.version)}
+                      {mysqlLastSavedAt
+                        ? ` · Saved ${new Date(mysqlLastSavedAt).toLocaleTimeString([], {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}`
+                        : ''}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-slate-500 leading-relaxed">
+                    Add <span className="font-mono">MYSQL_HOST</span>, <span className="font-mono">MYSQL_DATABASE</span>, <span className="font-mono">MYSQL_USER</span>, and <span className="font-mono">MYSQL_PASSWORD</span> in Hostinger hPanel Environment Variables to store live records on your MySQL server.
+                  </div>
+                )}
+              </div>
+
+              <div className="p-2.5 bg-white border border-slate-200 rounded-md space-y-1.5">
+                <div className="flex items-center gap-1.5 font-semibold text-slate-900">
+                  <Cloud className="w-3.5 h-3.5 text-orange-700" aria-hidden="true" />
+                  <span>Google Account Sync</span>
+                </div>
+                {googleSignedIn && user ? (
+                  <div className="text-[11px] text-slate-600 space-y-1">
+                    <div className="truncate font-medium text-slate-800" title={user.email || ''}>
+                      Signed in: {user.email}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void signOutUser()}
+                      className="px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 border border-slate-300 rounded hover:bg-slate-200"
+                    >
+                      Disconnect Google
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] text-slate-500">
+                      Link Google to sign in across devices and keep an optional cloud backup.
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void signInWithGoogle()}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold text-white bg-slate-900 rounded hover:bg-slate-800"
+                    >
+                      <Cloud className="w-3 h-3" aria-hidden="true" />
+                      <span>Sign In with Google</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {canEditCompany && (
+              <>
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-semibold text-slate-700">
+                    Preferred Live Storage Mode
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    {(
+                      [
+                        { id: 'auto', label: 'Auto (MySQL First)' },
+                        { id: 'hostinger_mysql', label: 'Hostinger MySQL' },
+                        { id: 'google_cloud', label: 'Google Cloud Only' },
+                      ] as Array<{ id: StorageModePreference; label: string }>
+                    ).map((opt) => {
+                      const active = storagePreference === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          data-testid={`storage-mode-${opt.id}`}
+                          onClick={() => setStoragePreference(opt.id)}
+                          aria-pressed={active}
+                          className={`px-2.5 py-2 text-xs font-medium rounded-md border transition-colors ${
+                            active
+                              ? 'bg-orange-700 text-white border-orange-700'
+                              : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={syncActionBusy || mysqlSyncing}
+                    onClick={() => void handleRefreshDb()}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-100 disabled:opacity-50"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>{mysqlSyncing ? 'Syncing...' : 'Refresh MySQL Status'}</span>
+                  </button>
+
+                  <a
+                    href="/api/db/schema.sql"
+                    download="hostinger_mysql_schema.sql"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-100"
+                  >
+                    <Download className="w-3.5 h-3.5 text-orange-700" aria-hidden="true" />
+                    <span>Download SQL Schema</span>
+                  </a>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyHostingerEnv()}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-100"
+                  >
+                    <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>{envCopied ? 'Copied .env Template' : 'Copy Hostinger .env'}</span>
+                  </button>
+
+                  {googleSignedIn && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={syncActionBusy}
+                        onClick={() => void handleBackupToGoogle()}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-md hover:bg-slate-100 disabled:opacity-50"
+                      >
+                        <Upload className="w-3.5 h-3.5 text-orange-700" aria-hidden="true" />
+                        <span>Backup to Google Cloud</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={syncActionBusy}
+                        onClick={() => void handleImportFromGoogle()}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-md hover:bg-slate-100 disabled:opacity-50"
+                      >
+                        <Download className="w-3.5 h-3.5 text-emerald-700" aria-hidden="true" />
+                        <span>Import from Google Cloud</span>
+                      </button>
+                    </>
+                  )}
+                </div>
+
+                {auditEntries.length > 0 && (
+                  <div className="pt-2 border-t border-slate-200 space-y-1.5">
+                    <div className="text-[11px] font-semibold text-slate-700">
+                      Recent Hostinger MySQL Sync Activity
+                    </div>
+                    <div className="space-y-1 max-h-28 overflow-y-auto">
+                      {auditEntries.map((entry) => (
+                        <div
+                          key={entry.id}
+                          className="flex items-center justify-between gap-2 text-[11px] px-2 py-1 bg-white border border-slate-200 rounded"
+                        >
+                          <span className="text-slate-700 truncate">
+                            {entry.summary || entry.eventType} ({entry.actorRole})
+                          </span>
+                          <span className="font-mono text-slate-500 shrink-0">
+                            {new Date(entry.createdAt).toLocaleString([], {
+                              month: 'short',
+                              day: 'numeric',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
           </div>
 
           {!canEditCompany ? (

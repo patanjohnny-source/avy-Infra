@@ -72,7 +72,7 @@ export function IndividualPaymentDetailsModal({
   const hideSalary = !canViewEmployeeFixedSalary(session);
 
   const today = getTodayIso();
-  const [periodMode, setPeriodMode] = useState<PayrollPeriodMode>(
+  const [periodMode, setPeriodMode] = useState<'daily' | PayrollPeriodMode>(
     initialPeriodMode || (initialPeriodStart || initialPeriodEnd ? 'custom' : 'all')
   );
   const [anchorDate, setAnchorDate] = useState(initialAnchorDate || initialPeriodStart || today);
@@ -123,18 +123,25 @@ export function IndividualPaymentDetailsModal({
     [attendance, advances, settlements, periodYear]
   );
 
-  const periodRange = useMemo(
-    () =>
-      computePayrollPeriodRange({
-        mode: periodMode,
-        anchorDate,
-        yearMonth: periodMonth,
-        year: periodYear,
-        customStart,
-        customEnd,
-      }),
-    [periodMode, anchorDate, periodMonth, periodYear, customStart, customEnd]
-  );
+  const periodRange = useMemo(() => {
+    if (periodMode === 'daily') {
+      return {
+        mode: 'custom' as const,
+        start: anchorDate,
+        end: anchorDate,
+        label: `Date: ${anchorDate}`,
+        shortLabel: anchorDate,
+      };
+    }
+    return computePayrollPeriodRange({
+      mode: periodMode,
+      anchorDate,
+      yearMonth: periodMonth,
+      year: periodYear,
+      customStart,
+      customEnd,
+    });
+  }, [periodMode, anchorDate, periodMonth, periodYear, customStart, customEnd]);
 
   const employee = useMemo(
     () => employees.find((e) => e.id === employeeId) || null,
@@ -256,6 +263,7 @@ export function IndividualPaymentDetailsModal({
                 {(
                   [
                     { id: 'all', label: 'All-Time' },
+                    { id: 'daily', label: 'Date-wise' },
                     { id: 'weekly', label: 'Weekly' },
                     { id: 'monthly', label: 'Monthly' },
                     { id: 'yearly', label: 'Yearly' },
@@ -304,6 +312,26 @@ export function IndividualPaymentDetailsModal({
                   >
                     <ChevronLeft className="w-3.5 h-3.5" />
                   </button>
+                )}
+
+                {periodMode === 'daily' && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label htmlFor="ind-daily-date" className="text-[11px] font-medium text-slate-600">
+                      Select Date:
+                    </label>
+                    <input
+                      id="ind-daily-date"
+                      type="date"
+                      value={anchorDate}
+                      onChange={(e) => {
+                        const d = e.target.value || today;
+                        setAnchorDate(d);
+                        setPeriodMonth(d.slice(0, 7));
+                        setPeriodYear(d.slice(0, 4));
+                      }}
+                      className="px-2.5 py-1 text-xs font-mono bg-white border border-slate-300 rounded"
+                    />
+                  </div>
                 )}
 
                 {periodMode === 'weekly' && (

@@ -7,6 +7,27 @@ import {
   serverTimestamp,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+import {
+  COLLECTION_READ_LIMITS,
+  FIRESTORE_PRICING_URL,
+  buildFirestoreUpgradeUrl,
+  extractReadableSyncError,
+  formatFirestoreQuotaNotice,
+  isFirestoreQuotaError,
+} from '../utils/firestoreQuota';
+
+export {
+  COLLECTION_READ_LIMITS,
+  FIRESTORE_PRICING_URL,
+  extractReadableSyncError,
+  formatFirestoreQuotaNotice,
+  isFirestoreQuotaError,
+};
+
+export const FIRESTORE_UPGRADE_URL = buildFirestoreUpgradeUrl(
+  firebaseConfig.projectId,
+  firebaseConfig.firestoreDatabaseId
+);
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -65,17 +86,27 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
+let connectionCheckPromise: Promise<boolean> | null = null;
+
 export async function testFirestoreConnection(): Promise<boolean> {
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-    return true;
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-      return false;
-    }
-    return true;
+  if (!connectionCheckPromise) {
+    connectionCheckPromise = (async () => {
+      try {
+        await getDocFromServer(doc(db, 'test', 'connection'));
+        return true;
+      } catch (error) {
+        if (isFirestoreQuotaError(error)) {
+          return false;
+        }
+        if (error instanceof Error && error.message.includes('the client is offline')) {
+          console.error('Please check your Firebase configuration.');
+          return false;
+        }
+        return true;
+      }
+    })();
   }
+  return connectionCheckPromise;
 }
 
 export function sanitizeId(raw: string): string {

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import {
   Building2,
+  ClipboardCheck,
   Cloud,
   Eye,
   EyeOff,
@@ -33,6 +34,12 @@ const ROLE_TABS: {
     icon: HardHat,
   },
   {
+    id: 'qc',
+    label: 'QC Checking Login',
+    subtitle: 'Floor & flat quality inspections, site issue raising & photo marking evidence',
+    icon: ClipboardCheck,
+  },
+  {
     id: 'employee',
     label: 'Employee Login',
     subtitle: 'Personal attendance sheet, payment status & advance balance ledger',
@@ -47,11 +54,13 @@ interface LoginPageProps {
 export function LoginPage({ onOpenSecurityPortal }: LoginPageProps) {
   const {
     companyProfile,
-    cloudConnected,
+    googleSignedIn,
+    dbStatus,
+    effectiveBackend,
     user,
     syncError,
     signInWithGoogle,
-    loginWithCredentials,
+    loginWithWorkspaceAuth,
   } = useStore();
 
   const companyName = companyProfile?.companyName || 'AVY INFRA';
@@ -62,6 +71,7 @@ export function LoginPage({ onOpenSecurityPortal }: LoginPageProps) {
   const [secret, setSecret] = useState('');
   const [showSecret, setShowSecret] = useState(false);
   const [error, setError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
 
   const activeTabInfo = ROLE_TABS.find((t) => t.id === role) || ROLE_TABS[0];
 
@@ -72,23 +82,33 @@ export function LoginPage({ onOpenSecurityPortal }: LoginPageProps) {
     setSecret('');
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
-    const result = loginWithCredentials(role, identifier, secret);
-    if (!result.ok) {
-      setError(result.error || 'Login failed. Check your credentials.');
+    setSubmitting(true);
+    try {
+      const result = await loginWithWorkspaceAuth(role, identifier, secret);
+      if (!result.ok) {
+        setError(result.error || 'Login failed. Check your credentials.');
+      }
+    } finally {
+      setSubmitting(false);
     }
   };
 
-  const handleQuickLogin = (targetRole: AuthRole, demoId: string, demoSecret: string) => {
+  const handleQuickLogin = async (targetRole: AuthRole, demoId: string, demoSecret: string) => {
     setRole(targetRole);
     setIdentifier(demoId);
     setSecret(demoSecret);
     setError('');
-    const result = loginWithCredentials(targetRole, demoId, demoSecret);
-    if (!result.ok) {
-      setError(result.error || 'Unable to sign in with demo account.');
+    setSubmitting(true);
+    try {
+      const result = await loginWithWorkspaceAuth(targetRole, demoId, demoSecret);
+      if (!result.ok) {
+        setError(result.error || 'Unable to sign in with demo account.');
+      }
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -147,6 +167,15 @@ export function LoginPage({ onOpenSecurityPortal }: LoginPageProps) {
                 </div>
               </div>
               <div className="flex items-start gap-2.5 text-xs">
+                <ClipboardCheck className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" aria-hidden="true" />
+                <div>
+                  <div className="font-semibold text-white">QC Floor &amp; Flat Checking</div>
+                  <div className="text-slate-400">
+                    Inspect floor &amp; flat tile work quality, upload marked photos, and raise issues for rectification.
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-start gap-2.5 text-xs">
                 <UserCheck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
                 <div>
                   <div className="font-semibold text-white">Employee Self-Service</div>
@@ -158,22 +187,30 @@ export function LoginPage({ onOpenSecurityPortal }: LoginPageProps) {
             </div>
           </div>
 
-          <div className="pt-4 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2.5">
-            {cloudConnected && user ? (
-              <div className="text-xs text-emerald-300 truncate">
-                Cloud Sync Active: {user.email}
+          <div className="pt-4 border-t border-slate-800 space-y-2.5">
+            {dbStatus?.connected && (
+              <div className="text-xs text-emerald-300 font-medium">
+                Live Database: Hostinger MySQL ({dbStatus.database})
               </div>
-            ) : (
-              <button
-                type="button"
-                onClick={signInWithGoogle}
-                className="inline-flex items-center gap-2 px-3 py-2 text-xs font-medium text-slate-200 bg-slate-800 border border-slate-700 rounded-md hover:bg-slate-700 transition-colors"
-              >
-                <Cloud className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Connect Google Cloud Sync</span>
-              </button>
             )}
-            <PWAInstallButton variant="login" />
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              {googleSignedIn && user ? (
+                <div className="text-xs text-emerald-300 truncate">
+                  Google Sync Linked: {user.email}
+                  {effectiveBackend === 'hostinger_mysql' ? ' (MySQL Live)' : ''}
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={signInWithGoogle}
+                  className="inline-flex items-center gap-2 px-3 py-2 min-h-[40px] text-xs font-medium text-slate-200 bg-slate-800 border border-slate-700 rounded-md hover:bg-slate-700 transition-colors"
+                >
+                  <Cloud className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Connect Google Sync</span>
+                </button>
+              )}
+              <PWAInstallButton variant="login" />
+            </div>
           </div>
         </div>
 
@@ -195,7 +232,7 @@ export function LoginPage({ onOpenSecurityPortal }: LoginPageProps) {
             <div
               role="tablist"
               aria-label="Select login role"
-              className="grid grid-cols-3 gap-1.5 p-1 bg-slate-100 rounded-lg"
+              className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 p-1 bg-slate-100 rounded-lg"
             >
               {ROLE_TABS.map((tab) => {
                 const Icon = tab.icon;
@@ -206,6 +243,7 @@ export function LoginPage({ onOpenSecurityPortal }: LoginPageProps) {
                     type="button"
                     role="tab"
                     aria-selected={active}
+                    data-testid={`login-role-tab-${tab.id}`}
                     onClick={() => handleRoleChange(tab.id)}
                     className={`flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
                       active
@@ -239,7 +277,9 @@ export function LoginPage({ onOpenSecurityPortal }: LoginPageProps) {
                     ? 'Admin Username or HR Email'
                     : role === 'supervisor'
                       ? 'Supervisor Employee ID or Registered Mobile'
-                      : 'Employee ID or Registered Mobile'}
+                      : role === 'qc'
+                        ? 'QC Inspector ID, Mobile, or QC Username'
+                        : 'Employee ID or Registered Mobile'}
                 </label>
                 <input
                   id="login-identifier"
@@ -252,7 +292,9 @@ export function LoginPage({ onOpenSecurityPortal }: LoginPageProps) {
                       ? 'admin'
                       : role === 'supervisor'
                         ? 'AVY-SUP-005 or 9866554433'
-                        : 'AVY-MSN-001 or 9848011223'
+                        : role === 'qc'
+                          ? 'AVY-QCC-007 or qc'
+                          : 'AVY-MSN-001 or 9848011223'
                   }
                   className="w-full px-3.5 py-2.5 text-sm font-mono border border-slate-300 rounded-md focus:outline-none focus:border-orange-600"
                 />
@@ -263,7 +305,11 @@ export function LoginPage({ onOpenSecurityPortal }: LoginPageProps) {
                   htmlFor="login-secret"
                   className="block text-xs font-medium text-slate-700 mb-1.5"
                 >
-                  {role === 'admin' ? 'Admin Password' : '4-Digit Login PIN'}
+                  {role === 'admin'
+                    ? 'Admin Password'
+                    : role === 'qc'
+                      ? '4-Digit QC PIN or QC Password'
+                      : '4-Digit Login PIN'}
                 </label>
                 <div className="relative">
                   <Lock
@@ -296,9 +342,20 @@ export function LoginPage({ onOpenSecurityPortal }: LoginPageProps) {
 
               <button
                 type="submit"
-                className="w-full py-2.5 px-4 text-sm font-semibold text-white bg-orange-700 rounded-md hover:bg-orange-800 transition-colors"
+                disabled={submitting}
+                className="w-full py-2.5 px-4 min-h-[44px] text-sm font-semibold text-white bg-orange-700 rounded-md hover:bg-orange-800 disabled:opacity-60 transition-colors"
               >
-                Sign In as {role === 'admin' ? 'Admin' : role === 'supervisor' ? 'Supervisor' : 'Employee'}
+                {submitting
+                  ? 'Signing In...'
+                  : `Sign In as ${
+                      role === 'admin'
+                        ? 'Admin'
+                        : role === 'supervisor'
+                          ? 'Supervisor'
+                          : role === 'qc'
+                            ? 'QC Inspector'
+                            : 'Employee'
+                    }`}
               </button>
             </form>
           </div>
@@ -309,9 +366,10 @@ export function LoginPage({ onOpenSecurityPortal }: LoginPageProps) {
               <KeyRound className="w-3.5 h-3.5 text-orange-700" aria-hidden="true" />
               <span>Quick Starter Accounts (Editable in Admin Role Access)</span>
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
               <button
                 type="button"
+                data-testid="quick-login-admin"
                 onClick={() => handleQuickLogin('admin', 'admin', 'admin123')}
                 className="p-2.5 text-left bg-slate-50 border border-slate-200 rounded-md hover:border-orange-400 hover:bg-orange-50/40 transition-colors"
               >
@@ -320,6 +378,7 @@ export function LoginPage({ onOpenSecurityPortal }: LoginPageProps) {
               </button>
               <button
                 type="button"
+                data-testid="quick-login-supervisor"
                 onClick={() => handleQuickLogin('supervisor', 'AVY-SUP-005', '1234')}
                 className="p-2.5 text-left bg-slate-50 border border-slate-200 rounded-md hover:border-orange-400 hover:bg-orange-50/40 transition-colors"
               >
@@ -330,6 +389,18 @@ export function LoginPage({ onOpenSecurityPortal }: LoginPageProps) {
               </button>
               <button
                 type="button"
+                data-testid="quick-login-qc"
+                onClick={() => handleQuickLogin('qc', 'AVY-QCC-007', '1234')}
+                className="p-2.5 text-left bg-slate-50 border border-slate-200 rounded-md hover:border-orange-400 hover:bg-orange-50/40 transition-colors"
+              >
+                <div className="text-xs font-semibold text-slate-900">QC Checking</div>
+                <div className="text-[11px] font-mono text-slate-600 mt-0.5">
+                  AVY-QCC-007 / 1234
+                </div>
+              </button>
+              <button
+                type="button"
+                data-testid="quick-login-employee"
                 onClick={() => handleQuickLogin('employee', 'AVY-MSN-001', '1234')}
                 className="p-2.5 text-left bg-slate-50 border border-slate-200 rounded-md hover:border-orange-400 hover:bg-orange-50/40 transition-colors"
               >

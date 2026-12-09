@@ -55,6 +55,7 @@ const ROLE_OPTIONS: Array<'All' | EmployeeRole> = [
   'Material Shifting',
   'Supervisor',
   'Engineer',
+  'QC Checker',
 ];
 
 const THEME_IDS: CustomQrAccentTheme[] = [

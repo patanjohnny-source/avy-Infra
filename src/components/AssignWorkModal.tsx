@@ -20,6 +20,7 @@ import {
   getScopedProjects,
   getScopedTowers,
 } from '../utils/authAccess';
+import { evaluateFlatPreWorkReadiness } from '../utils/flatMaterials';
 
 interface AssignWorkModalProps {
   isOpen: boolean;
@@ -43,6 +44,7 @@ export function AssignWorkModal({
     flats: allFlats,
     employees: allEmployees,
     assignments,
+    flatMaterialPlans = [],
     companyProfile,
     assignWorkToFlat,
     completeAssignment,
@@ -207,6 +209,16 @@ export function AssignWorkModal({
     if (!employeeId) return null;
     return findActiveUnfinishedAssignment(employeeId, assignments, flats, projects, towers);
   }, [employeeId, assignments, flats, projects, towers]);
+
+  const currentFlatMaterialPlan = useMemo(
+    () => (currentFlat ? flatMaterialPlans.find((p) => p.flatId === currentFlat.id) || null : null),
+    [flatMaterialPlans, currentFlat]
+  );
+
+  const flatMaterialReadiness = useMemo(
+    () => evaluateFlatPreWorkReadiness(currentFlatMaterialPlan),
+    [currentFlatMaterialPlan]
+  );
 
   if (!isOpen) return null;
 
@@ -464,6 +476,40 @@ export function AssignWorkModal({
               </select>
             </div>
           </div>
+
+          {/* Pre-Work Material Readiness Check Alert */}
+          {currentFlat && (
+            <div
+              data-testid="assign-work-material-readiness"
+              className={`p-3 rounded-md border text-xs flex flex-wrap items-center justify-between gap-2 ${
+                flatMaterialReadiness.isAllReached
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                  : 'bg-amber-50 border-amber-300 text-amber-950'
+              }`}
+            >
+              <div className="flex items-start gap-2">
+                {flatMaterialReadiness.isAllReached ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" aria-hidden="true" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+                )}
+                <div>
+                  <div className="font-semibold">
+                    Unit {currentFlat.unitNumber} Pre-Work Material Check:{' '}
+                    {flatMaterialReadiness.isAllReached ? 'Ready to Start' : 'Pending Items'}
+                  </div>
+                  <div className="text-[11px] mt-0.5">
+                    Tiles: <strong className="uppercase">{flatMaterialReadiness.tilesStatus}</strong> ·{' '}
+                    Cement: <strong className="uppercase">{flatMaterialReadiness.cementStatus}</strong> ·{' '}
+                    Chemical: <strong className="uppercase">{flatMaterialReadiness.chemicalStatus}</strong>
+                    {currentFlatMaterialPlan?.tileItems?.length
+                      ? ` (${flatMaterialReadiness.totalTilePieces} tile pcs planned)`
+                      : ' (Plan & confirm arrival in Projects & Flats -> Tiles & Materials)'}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Searchable Employee Selector */}
           <div className="p-3 bg-slate-50 border border-slate-200 rounded-md space-y-2">

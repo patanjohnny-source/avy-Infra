@@ -4,6 +4,7 @@ import {
   Building2,
   CalendarCheck,
   Camera,
+  ClipboardCheck,
   Cloud,
   FileSpreadsheet,
   FileText,
@@ -21,6 +22,7 @@ import {
   Sun,
   Users,
   Wallet,
+  Wrench,
   X,
 } from 'lucide-react';
 import { StoreProvider, useStore } from './context/StoreContext';
@@ -46,6 +48,8 @@ import { GoogleMapsProvider } from './components/GoogleMapsProvider';
 import { ProjectLogsReportModal } from './components/ProjectLogsReportModal';
 import { TeamMessengerView } from './components/TeamMessengerView';
 import { PhotoReportsView, type PhotoReportLaunchContext } from './components/PhotoReportsView';
+import { MachineryView } from './components/MachineryView';
+import { QcInspectionView } from './components/QcInspectionView';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { SecurityPortalRoot } from './components/security/SecurityPortalRoot';
 import type { AdvanceType, TileZoneKey, WhatsappMessagePayload } from './types/avy';
@@ -57,19 +61,118 @@ import {
   getScopedTowers,
   isAdminSession,
   isEmployeeSession,
+  isQcSession,
   isSupervisorSession,
 } from './utils/authAccess';
 import type { GlobalSearchResultItem } from './utils/globalSearch';
 import { countUnreadMessengerMessages } from './utils/messenger';
 import { parseQrScanParams } from './utils/qrProfile';
+import {
+  FIRESTORE_PRICING_URL,
+  FIRESTORE_UPGRADE_URL,
+  formatFirestoreQuotaNotice,
+  isFirestoreQuotaError,
+} from './lib/firebase';
+
+interface WorkspaceErrorBoundaryState {
+  hasError: boolean;
+  error: unknown;
+}
+
+class WorkspaceErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  WorkspaceErrorBoundaryState
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, error: null };
+  }
+
+  static getDerivedStateFromError(error: unknown): WorkspaceErrorBoundaryState {
+    return { hasError: true, error };
+  }
+
+  render() {
+    if (!this.state.hasError) {
+      return this.props.children;
+    }
+
+    const isQuota = isFirestoreQuotaError(this.state.error);
+    return (
+      <div
+        role="alert"
+        data-testid="workspace-error-boundary"
+        className="min-h-screen flex items-center justify-center bg-slate-50 p-4 text-slate-900"
+      >
+        <div className="max-w-lg w-full bg-white border border-slate-200 rounded-lg shadow-sm p-6 space-y-4">
+          <div className="space-y-1.5">
+            <h1 className="font-display text-lg font-bold text-slate-900">
+              {isQuota
+                ? 'Firebase Daily Quota Limit Reached'
+                : 'Workspace Interrupted'}
+            </h1>
+            <p className="text-sm text-slate-600 leading-relaxed">
+              {isQuota
+                ? formatFirestoreQuotaNotice()
+                : 'Something unexpected interrupted the workspace view. Your local data remains preserved.'}
+            </p>
+            {isQuota && (
+              <p className="text-xs text-slate-500 leading-relaxed">
+                Free daily read quotas reset the next day at midnight Pacific Time. Review Spark plan limits under the Enterprise edition section or upgrade your database billing plan.
+              </p>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => this.setState({ hasError: false, error: null })}
+              className="px-4 py-2 text-xs font-semibold text-white bg-orange-700 rounded-md hover:bg-orange-800"
+            >
+              Resume Workspace
+            </button>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-100"
+            >
+              Reload Page
+            </button>
+            {isQuota && (
+              <>
+                <a
+                  href={FIRESTORE_PRICING_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 border border-slate-300 rounded-md hover:bg-slate-200"
+                >
+                  Firestore Pricing &amp; Quota
+                </a>
+                <a
+                  href={FIRESTORE_UPGRADE_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-3 py-2 text-xs font-semibold text-amber-950 bg-amber-100 border border-amber-300 rounded-md hover:bg-amber-200"
+                >
+                  Upgrade Firebase Database
+                </a>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+}
 
 const SECTION_TITLES: Record<AppSection, string> = {
   overview: 'Site Operations Overview',
   projects: 'Projects, Towers & Flat Matrix',
   workforce: 'Workforce, IDs & Site Deployment',
+  machinery: 'Machinery, Blades & Carbons Allotment',
   payroll: 'Attendance, Monthly Register & Payroll',
   expenses: 'Project & Tower Expenses, Food & Timelines',
   sitelogs: 'Daily Site Log & Tower Progress Journal',
+  qc_checking: 'QC Floor & Flat Quality Checking',
   photo_reports: 'Curing & Site Issue Photo Marking Reports',
   messenger: 'Team & Site Communication Messenger',
   billing: 'Quotations, Invoices & Project Tax Organizer',
@@ -90,6 +193,9 @@ function AppShell() {
     employees,
     teamMessages,
     syncError,
+    firestoreQuotaExceeded,
+    firestoreUpgradeUrl,
+    retryCloudSync,
     signInWithGoogle,
     signOutUser,
     seedCloudFromLocal,
@@ -145,8 +251,14 @@ function AppShell() {
   }, []);
 
   useEffect(() => {
+    if (session?.role === 'qc') {
+      setSection('qc_checking');
+    }
+  }, [session?.role, session?.loginAt]);
+
+  useEffect(() => {
     if (session && !isEmployeeSession(session) && !canAccessWorkspaceSection(session, section)) {
-      setSection('overview');
+      setSection(isQcSession(session) ? 'qc_checking' : 'overview');
     }
   }, [session, section]);
 
@@ -244,6 +356,7 @@ function AppShell() {
 
   const isAdmin = isAdminSession(session);
   const isSupervisor = isSupervisorSession(session);
+  const isQc = isQcSession(session);
   const assignedTowers = getScopedTowers(session, towers);
   const assignedTowerLabel = assignedTowers.map((t) => t.name).join(', ') || 'Assigned Tower';
   const scopedSearchProjects = getScopedProjects(session, projects, towers);
@@ -292,11 +405,13 @@ function AppShell() {
       { id: 'overview', label: 'Overview', icon: LayoutDashboard },
       { id: 'projects', label: isSupervisor ? 'Tower & Flats' : 'Projects & Flats', icon: Building2 },
       { id: 'workforce', label: isSupervisor ? 'Tower Crew & IDs' : 'Workforce & IDs', icon: Users },
+      { id: 'machinery', label: 'Machinery & Tools', icon: Wrench },
       { id: 'payroll', label: isSupervisor ? 'Attendance & Food' : 'Attendance & Payroll', icon: CalendarCheck },
       { id: 'expenses', label: 'Expenses & Timelines', icon: ReceiptIndianRupee },
       { id: 'billing', label: 'Invoices & Quotes', icon: FileSpreadsheet },
       { id: 'documents', label: 'Docs & Letters', icon: FileText },
       { id: 'sitelogs', label: 'Daily Site Log', icon: ScrollText },
+      { id: 'qc_checking', label: 'QC Checking', icon: ClipboardCheck },
       { id: 'photo_reports', label: 'Photo Marking', icon: Camera },
       { id: 'messenger', label: 'Team Messenger', icon: MessageSquare },
     ] as const
@@ -334,16 +449,20 @@ function AppShell() {
     <div className="min-h-screen flex bg-slate-50 text-slate-900">
       {/* Desktop Left Sidebar */}
       <aside className="hidden lg:flex lg:w-60 lg:flex-col lg:fixed lg:inset-y-0 bg-slate-900 text-slate-100 border-r border-slate-800">
-        <div className="px-6 py-5 border-b border-slate-800">
+        <div className="px-6 py-5 border-b border-slate-800 shrink-0">
           <div className="font-display text-lg font-bold tracking-tight text-white truncate">
             {companyName}
           </div>
           <div className="text-xs text-slate-400 mt-0.5 truncate">
-            {isAdmin ? 'Admin Full Control' : `Supervisor · ${assignedTowerLabel}`}
+            {isAdmin
+              ? 'Admin Full Control'
+              : isQc
+                ? 'QC Floor & Flat Checking'
+                : `Supervisor · ${assignedTowerLabel}`}
           </div>
         </div>
 
-        <nav className="flex-1 px-3 py-5 space-y-1" aria-label="Main Navigation">
+        <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1" aria-label="Main Navigation">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = section === item.id;
@@ -412,7 +531,7 @@ function AppShell() {
           <div className="px-2.5 py-2 rounded bg-slate-800/80 border border-slate-700/80 space-y-0.5">
             <div className="flex items-center gap-1.5 text-[11px] font-semibold text-orange-300">
               <ShieldCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-              <span>{isAdmin ? 'Admin' : 'Supervisor'}</span>
+              <span>{isAdmin ? 'Admin' : isQc ? 'QC Inspector' : 'Supervisor'}</span>
               {session.empCode && <span className="font-mono text-slate-300">({session.empCode})</span>}
             </div>
             <div className="text-xs font-medium text-white truncate">{session.displayName}</div>
@@ -478,24 +597,30 @@ function AppShell() {
             onClick={() => setMobileMenuOpen(false)}
             aria-hidden="true"
           />
-          <aside className="relative w-64 max-w-[80vw] bg-slate-900 text-slate-100 flex flex-col z-50">
-            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800">
+          <aside
+            data-testid="mobile-drawer"
+            className="relative w-72 max-w-[85vw] h-full max-h-[100dvh] bg-slate-900 text-slate-100 flex flex-col z-50 overflow-hidden shadow-2xl"
+          >
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800 shrink-0">
               <div className="min-w-0">
                 <div className="font-display text-lg font-bold text-white truncate">{companyName}</div>
                 <div className="text-[11px] text-slate-400 truncate">
-                  {isAdmin ? 'Admin Access' : `Sup · ${assignedTowerLabel}`}
+                  {isAdmin ? 'Admin Access' : isQc ? 'QC Checking' : `Sup · ${assignedTowerLabel}`}
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}
                 aria-label="Close navigation menu"
-                className="p-2 text-slate-300 hover:text-white"
+                className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center text-slate-300 hover:text-white rounded-md hover:bg-slate-800"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <nav className="flex-1 px-3 py-4 space-y-1" aria-label="Mobile Navigation">
+            <nav
+              className="flex-1 overflow-y-auto overscroll-contain px-3 py-3 space-y-1"
+              aria-label="Mobile Navigation"
+            >
               {navItems.map((item) => {
                 const Icon = item.icon;
                 const active = section === item.id;
@@ -504,14 +629,14 @@ function AppShell() {
                     key={item.id}
                     type="button"
                     onClick={() => handleNavigate(item.id)}
-                    className={`w-full flex items-center gap-3 px-3 py-2.5 text-sm font-medium rounded-md ${
+                    className={`w-full min-h-[44px] flex items-center gap-3 px-3 py-2.5 text-sm font-medium rounded-md ${
                       active
                         ? 'bg-orange-700 text-white'
                         : 'text-slate-300 hover:bg-slate-800 hover:text-white'
                     }`}
                   >
                     <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
-                    <span>{item.label}</span>
+                    <span className="truncate">{item.label}</span>
                     {item.id === 'messenger' && unreadMessengerCount > 0 && (
                       <span className="ml-auto px-1.5 py-0.5 text-[10px] font-mono font-bold rounded-full bg-orange-500 text-white">
                         {unreadMessengerCount}
@@ -521,61 +646,63 @@ function AppShell() {
                 );
               })}
 
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  setCompanySettingsOpen(true);
-                }}
-                className="w-full flex items-center gap-3 px-3 py-2.5 text-sm font-medium text-slate-300 rounded-md hover:bg-slate-800 hover:text-white"
-              >
-                {isAdmin ? (
-                  <Building className="w-4 h-4 shrink-0" aria-hidden="true" />
-                ) : (
-                  <Settings className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <div className="pt-2 mt-2 border-t border-slate-800 space-y-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    setCompanySettingsOpen(true);
+                  }}
+                  className="w-full min-h-[44px] flex items-center gap-3 px-3 py-2.5 text-sm font-medium text-slate-300 rounded-md hover:bg-slate-800 hover:text-white"
+                >
+                  {isAdmin ? (
+                    <Building className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  ) : (
+                    <Settings className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  )}
+                  <span>{isAdmin ? 'Settings & Company' : 'Display & Settings'}</span>
+                </button>
+                {isAdmin && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMobileMenuOpen(false);
+                        setAdminAccessOpen(true);
+                      }}
+                      className="w-full min-h-[44px] flex items-center gap-3 px-3 py-2.5 text-sm font-medium text-slate-300 rounded-md hover:bg-slate-800 hover:text-white"
+                    >
+                      <KeyRound className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      <span>Role &amp; Login Access</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMobileMenuOpen(false);
+                        setSecurityPortalOpen(true);
+                      }}
+                      className="w-full min-h-[44px] flex items-center gap-3 px-3 py-2.5 text-sm font-medium text-amber-300 rounded-md hover:bg-slate-800 hover:text-white"
+                    >
+                      <Lock className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      <span>Source &amp; Dev Security</span>
+                    </button>
+                  </>
                 )}
-                <span>{isAdmin ? 'Settings & Company' : 'Display & Settings'}</span>
-              </button>
-              {isAdmin && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMobileMenuOpen(false);
-                      setAdminAccessOpen(true);
-                    }}
-                    className="w-full flex items-center gap-3 px-3 py-2.5 text-sm font-medium text-slate-300 rounded-md hover:bg-slate-800 hover:text-white"
-                  >
-                    <KeyRound className="w-4 h-4 shrink-0" aria-hidden="true" />
-                    <span>Role &amp; Login Access</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMobileMenuOpen(false);
-                      setSecurityPortalOpen(true);
-                    }}
-                    className="w-full flex items-center gap-3 px-3 py-2.5 text-sm font-medium text-amber-300 rounded-md hover:bg-slate-800 hover:text-white"
-                  >
-                    <Lock className="w-4 h-4 shrink-0" aria-hidden="true" />
-                    <span>Source &amp; Dev Security</span>
-                  </button>
-                </>
-              )}
-              <div className="pt-2">
-                <PWAInstallButton
-                  variant="sidebar"
-                  onOpenCallback={() => setMobileMenuOpen(false)}
-                />
+                <div className="pt-1">
+                  <PWAInstallButton
+                    variant="sidebar"
+                    onOpenCallback={() => setMobileMenuOpen(false)}
+                  />
+                </div>
               </div>
             </nav>
-            <div className="p-4 border-t border-slate-800 space-y-2">
+            <div className="shrink-0 p-4 border-t border-slate-800 space-y-2 pb-[max(1rem,env(safe-area-inset-bottom))]">
               {isAdmin && (
                 cloudConnected && user ? (
                   <button
                     type="button"
                     onClick={signOutUser}
-                    className="w-full px-3 py-2 text-xs font-medium text-slate-200 border border-slate-700 rounded"
+                    className="w-full min-h-[40px] px-3 py-2 text-xs font-medium text-slate-200 border border-slate-700 rounded hover:bg-slate-800"
                   >
                     Disconnect Cloud ({user.email})
                   </button>
@@ -583,7 +710,7 @@ function AppShell() {
                   <button
                     type="button"
                     onClick={signInWithGoogle}
-                    className="w-full px-3 py-2 text-xs font-medium text-white bg-slate-800 border border-slate-700 rounded"
+                    className="w-full min-h-[40px] px-3 py-2 text-xs font-medium text-white bg-slate-800 border border-slate-700 rounded hover:bg-slate-700"
                   >
                     Sign In for Cloud Sync
                   </button>
@@ -592,10 +719,10 @@ function AppShell() {
               <button
                 type="button"
                 onClick={handleLogout}
-                className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-slate-800 border border-slate-700 rounded"
+                className="w-full min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-slate-800 border border-slate-700 rounded hover:bg-red-900/60"
               >
                 <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Logout ({session.displayName})</span>
+                <span className="truncate">Logout ({session.displayName})</span>
               </button>
             </div>
           </aside>
@@ -605,27 +732,127 @@ function AppShell() {
       {/* Main Content Area */}
       <div className="flex-1 lg:pl-60 flex flex-col min-w-0">
         {/* Top Bar */}
-        <header className="sticky top-0 z-30 bg-white border-b border-slate-200 px-3 sm:px-6 lg:px-8 h-14 flex items-center justify-between gap-2 sm:gap-4">
-          <div className="flex items-center gap-2 sm:gap-3 min-w-0 shrink">
-            <button
-              type="button"
-              onClick={() => setMobileMenuOpen(true)}
-              aria-label="Open navigation menu"
-              className="lg:hidden p-2 -ml-1.5 text-slate-600 hover:text-slate-900 rounded-md shrink-0"
-            >
-              <Menu className="w-5 h-5" />
-            </button>
-            <div className="hidden xl:flex items-center gap-2 text-sm truncate">
-              <span className="font-semibold text-slate-900 whitespace-nowrap">{companyName}</span>
-              <span className="text-slate-400" aria-hidden="true">/</span>
-              <span className="text-slate-600 truncate max-w-[190px]">
-                {isSupervisor ? `${assignedTowerLabel} · ` : ''}
-                {SECTION_TITLES[section]}
+        <header className="sticky top-0 z-30 bg-white border-b border-slate-200 px-3 sm:px-6 lg:px-8">
+          <div className="h-14 flex items-center justify-between gap-2 sm:gap-4">
+            <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+              <button
+                type="button"
+                data-testid="mobile-menu-trigger"
+                onClick={() => setMobileMenuOpen(true)}
+                aria-label="Open navigation menu"
+                className="lg:hidden min-h-[44px] min-w-[44px] -ml-2 inline-flex items-center justify-center text-slate-700 hover:text-slate-900 rounded-md shrink-0"
+              >
+                <Menu className="w-5 h-5" />
+              </button>
+              <div className="lg:hidden min-w-0">
+                <div className="font-display font-bold text-sm text-slate-900 truncate">
+                  {companyName}
+                </div>
+                <div className="text-[11px] text-slate-500 truncate">
+                  {SECTION_TITLES[section]}
+                </div>
+              </div>
+              <div className="hidden 2xl:flex items-center gap-2 text-sm truncate">
+                <span className="font-semibold text-slate-900 whitespace-nowrap">{companyName}</span>
+                <span className="text-slate-400" aria-hidden="true">/</span>
+                <span className="text-slate-600 truncate max-w-[180px]">
+                  {isSupervisor ? `${assignedTowerLabel} · ` : ''}
+                  {SECTION_TITLES[section]}
+                </span>
+              </div>
+            </div>
+
+            <div className="hidden md:flex flex-1 justify-center md:justify-start 2xl:justify-center min-w-[220px] max-w-md">
+              <GlobalHeaderSearch
+                projects={scopedSearchProjects}
+                towers={assignedTowers}
+                flats={scopedSearchFlats}
+                employees={scopedSearchEmployees}
+                onSelectResult={handleGlobalSearchSelect}
+              />
+            </div>
+
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              <span
+                className={`hidden 2xl:inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded border whitespace-nowrap ${
+                  isAdmin
+                    ? 'bg-slate-100 text-slate-800 border-slate-300'
+                    : isQc
+                      ? 'bg-sky-50 text-sky-900 border-sky-300'
+                      : 'bg-amber-50 text-amber-900 border-amber-300'
+                }`}
+              >
+                <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>
+                  {isAdmin
+                    ? `Admin: ${session.displayName}`
+                    : isQc
+                      ? `QC: ${session.displayName}`
+                      : `Supervisor: ${session.displayName}`}
+                </span>
               </span>
+
+              {!isQc && (
+                <button
+                  type="button"
+                  data-testid="topbar-project-logs-report-btn"
+                  onClick={() => openProjectLogsReport()}
+                  aria-label="Open Project Logs Summary Report"
+                  className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 border border-slate-200 rounded-md hover:bg-slate-200 whitespace-nowrap"
+                >
+                  <ScrollText className="w-3.5 h-3.5 text-orange-700" aria-hidden="true" />
+                  <span>Logs Report</span>
+                </button>
+              )}
+
+              <PWAInstallButton variant="topbar" />
+
+              <button
+                type="button"
+                data-testid="topbar-settings-button"
+                onClick={() => setCompanySettingsOpen(true)}
+                aria-label="Open settings menu"
+                className="inline-flex items-center justify-center gap-1.5 min-h-[38px] px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 border border-slate-200 rounded-md hover:bg-slate-200 whitespace-nowrap"
+              >
+                <Settings className="w-4 h-4 sm:w-3.5 sm:h-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">Settings</span>
+              </button>
+
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => setAdminAccessOpen(true)}
+                  className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 border border-slate-200 rounded-md hover:bg-slate-200 whitespace-nowrap"
+                >
+                  <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Access &amp; PINs</span>
+                </button>
+              )}
+
+              {!isQc && (
+                <button
+                  type="button"
+                  onClick={() => openGiveAdvance()}
+                  className="inline-flex items-center gap-1.5 min-h-[38px] px-2.5 sm:px-3.5 py-1.5 text-xs font-semibold text-white bg-orange-700 rounded-md hover:bg-orange-800 transition-colors whitespace-nowrap"
+                >
+                  <Wallet className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Advance</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={handleLogout}
+                aria-label="Logout of workspace"
+                className="hidden sm:inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-100 whitespace-nowrap"
+              >
+                <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Logout</span>
+              </button>
             </div>
           </div>
 
-          <div className="flex-1 flex justify-center min-w-0 max-w-md">
+          <div className="md:hidden pb-2.5">
             <GlobalHeaderSearch
               projects={scopedSearchProjects}
               towers={assignedTowers}
@@ -634,83 +861,55 @@ function AppShell() {
               onSelectResult={handleGlobalSearchSelect}
             />
           </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            <span
-              className={`hidden 2xl:inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded border whitespace-nowrap ${
-                isAdmin
-                  ? 'bg-slate-100 text-slate-800 border-slate-300'
-                  : 'bg-amber-50 text-amber-900 border-amber-300'
-              }`}
-            >
-              <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>
-                {isAdmin
-                  ? `Admin: ${session.displayName}`
-                  : `Supervisor: ${session.displayName}`}
-              </span>
-            </span>
-
-            <button
-              type="button"
-              data-testid="topbar-project-logs-report-btn"
-              onClick={() => openProjectLogsReport()}
-              aria-label="Open Project Logs Summary Report"
-              className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 border border-slate-200 rounded-md hover:bg-slate-200 whitespace-nowrap"
-            >
-              <ScrollText className="w-3.5 h-3.5 text-orange-700" aria-hidden="true" />
-              <span>Logs Report</span>
-            </button>
-
-            <PWAInstallButton variant="topbar" />
-
-            <button
-              type="button"
-              data-testid="topbar-settings-button"
-              onClick={() => setCompanySettingsOpen(true)}
-              aria-label="Open settings menu"
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 border border-slate-200 rounded-md hover:bg-slate-200 whitespace-nowrap"
-            >
-              <Settings className="w-3.5 h-3.5" aria-hidden="true" />
-              <span className="hidden sm:inline">Settings</span>
-            </button>
-
-            {isAdmin && (
-              <button
-                type="button"
-                onClick={() => setAdminAccessOpen(true)}
-                className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 border border-slate-200 rounded-md hover:bg-slate-200 whitespace-nowrap"
-              >
-                <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Access &amp; PINs</span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={() => openGiveAdvance()}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-orange-700 rounded-md hover:bg-orange-800 transition-colors whitespace-nowrap"
-            >
-              <Wallet className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Give Advance</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={handleLogout}
-              aria-label="Logout of workspace"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-100 whitespace-nowrap"
-            >
-              <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-              <span className="hidden sm:inline">Logout</span>
-            </button>
-          </div>
         </header>
 
         {/* Sync Banner if empty cloud workspace or error */}
         {syncError && isAdmin && (
-          <div className="mx-4 sm:mx-6 lg:mx-8 mt-4 p-3 text-xs text-red-800 bg-red-50 border border-red-200 rounded-md">
-            Cloud Sync Notice: {syncError}
+          <div
+            role="alert"
+            data-testid="cloud-sync-alert-banner"
+            className={`mx-4 sm:mx-6 lg:mx-8 mt-4 p-3.5 text-xs rounded-md border flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 ${
+              firestoreQuotaExceeded
+                ? 'text-amber-950 bg-amber-50 border-amber-300'
+                : 'text-red-800 bg-red-50 border-red-200'
+            }`}
+          >
+            <div className="space-y-1">
+              <div className="font-semibold">
+                {firestoreQuotaExceeded
+                  ? 'Firebase Daily Read Quota Reached — Running Safely on Local / MySQL Storage'
+                  : 'Cloud Sync Notice'}
+              </div>
+              <p className="leading-relaxed">{syncError}</p>
+            </div>
+            {firestoreQuotaExceeded && (
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  data-testid="retry-cloud-sync-btn"
+                  onClick={retryCloudSync}
+                  className="px-3 py-1.5 text-xs font-semibold text-amber-950 bg-white border border-amber-400 rounded hover:bg-amber-100 whitespace-nowrap"
+                >
+                  Retry Cloud Sync
+                </button>
+                <a
+                  href={FIRESTORE_PRICING_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-3 py-1.5 text-xs font-medium text-amber-950 bg-amber-100 border border-amber-300 rounded hover:bg-amber-200 whitespace-nowrap"
+                >
+                  Spark Plan &amp; Quota Info
+                </a>
+                <a
+                  href={firestoreUpgradeUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-3 py-1.5 text-xs font-semibold text-white bg-orange-700 rounded hover:bg-orange-800 whitespace-nowrap"
+                >
+                  Upgrade Firebase Database
+                </a>
+              </div>
+            )}
           </div>
         )}
 
@@ -772,6 +971,14 @@ function AppShell() {
             />
           )}
 
+          {section === 'machinery' && canAccessWorkspaceSection(session, 'machinery') && (
+            <MachineryView />
+          )}
+
+          {section === 'qc_checking' && canAccessWorkspaceSection(session, 'qc_checking') && (
+            <QcInspectionView />
+          )}
+
           {section === 'payroll' && (
             <AttendancePayrollView
               preselectedEmployeeCard={preselectedAttCard}
@@ -814,15 +1021,23 @@ function AppShell() {
       <nav
         aria-label="Mobile Quick Navigation"
         data-testid="mobile-bottom-nav"
-        className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 grid grid-cols-5 h-16 px-1"
+        className={`lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 grid ${
+          isQc ? 'grid-cols-4' : 'grid-cols-5'
+        } min-h-[60px] pb-[env(safe-area-inset-bottom)] px-1`}
       >
         {(
-          [
-            { id: 'overview' as AppSection, label: 'Home', icon: LayoutDashboard },
-            { id: 'projects' as AppSection, label: 'Flats', icon: Building2 },
-            { id: 'payroll' as AppSection, label: 'Payroll', icon: CalendarCheck },
-            { id: 'messenger' as AppSection, label: 'Chat', icon: MessageSquare },
-          ] as const
+          isQc
+            ? ([
+                { id: 'qc_checking' as AppSection, label: 'QC Check', icon: ClipboardCheck },
+                { id: 'projects' as AppSection, label: 'Flats', icon: Building2 },
+                { id: 'photo_reports' as AppSection, label: 'Photos', icon: Camera },
+              ] as const)
+            : ([
+                { id: 'overview' as AppSection, label: 'Home', icon: LayoutDashboard },
+                { id: 'projects' as AppSection, label: 'Flats', icon: Building2 },
+                { id: 'payroll' as AppSection, label: 'Attendance', icon: CalendarCheck },
+                { id: 'messenger' as AppSection, label: 'Chat', icon: MessageSquare },
+              ] as const)
         )
           .filter((item) => canAccessWorkspaceSection(session, item.id))
           .map((item) => {
@@ -833,7 +1048,7 @@ function AppShell() {
                 key={item.id}
                 type="button"
                 onClick={() => handleNavigate(item.id)}
-                className={`relative flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
+                className={`relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
                   active
                     ? 'text-orange-700 dark:text-orange-400 font-semibold'
                     : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
@@ -853,7 +1068,7 @@ function AppShell() {
           type="button"
           onClick={() => setMobileMenuOpen(true)}
           aria-label="Open all modules menu"
-          className="flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
+          className="min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
         >
           <Menu className="w-4 h-4 shrink-0" aria-hidden="true" />
           <span>Menu</span>
@@ -945,7 +1160,9 @@ export default function App() {
               </span>
             </div>
           )}
-          <AppShell />
+          <WorkspaceErrorBoundary>
+            <AppShell />
+          </WorkspaceErrorBoundary>
           <OfflineIndicator />
         </StoreProvider>
       </GoogleMapsProvider>

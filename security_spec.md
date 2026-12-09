@@ -1,11 +1,13 @@
 # AVY INFRA Firestore Security Specification
 
 ## 1. Data Invariants
-1. **Strict Workspace Ownership**: Every record in `projects`, `towers`, `flats`, `employees`, `employee_backups`, `assignments`, `attendance`, `advances`, `settlements`, `payment_deletion_logs`, `photo_reports`, and `photo_report_items` has an immutable `ownerId` matching `request.auth.uid` of a verified user (`email_verified == true`).
+1. **Strict Workspace Ownership**: Every record in `projects`, `towers`, `flats`, `employees`, `employee_backups`, `assignments`, `attendance`, `advances`, `settlements`, `payment_deletion_logs`, `photo_reports`, `photo_report_items`, `machinery_allotments`, `flat_material_plans`, and `qc_inspections` has an immutable `ownerId` matching `request.auth.uid` of a verified user (`email_verified == true`).
 2. **Relational Integrity**:
    - A `tower` cannot be created unless its `projectId` exists and belongs to `request.auth.uid`.
    - A `flat` cannot be created unless its `projectId` and `towerId` exist and belong to `request.auth.uid`.
    - A `workAssignment` cannot be created unless `projectId`, `towerId`, `flatId`, and `employeeId` exist and belong to `request.auth.uid`.
+   - A `machinery_allotment` cannot be created unless `employeeId` and `projectId` exist and belong to `request.auth.uid`.
+   - A `flat_material_plan` or `qc_inspection` cannot be created unless `projectId`, `towerId`, and `flatId` exist and belong to `request.auth.uid`.
    - An `attendance`, `advance`, or `settlement` record cannot be created unless `employeeId` exists and belongs to `request.auth.uid`.
    - A `photo_report` cannot be created unless its `projectId` and `towerId` exist and belong to `request.auth.uid`; a `photo_report_item` cannot be created unless its `reportId` exists in `photo_reports` and belongs to `request.auth.uid`.
    - Historical `attendance`, `advances`, `settlements`, `deployments`, and `assignments` are preserved when an employee is archived to `employee_backups` and removed from active `employees`.

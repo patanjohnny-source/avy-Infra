@@ -113,6 +113,7 @@ import {
 } from './ImageProofLightboxModal';
 import { IndividualPaymentDetailsModal } from './IndividualPaymentDetailsModal';
 import { PaymentProofUploadBox, type PaymentProofState } from './PaymentProofUploadBox';
+import { PaymentStatementsPanel } from './PaymentStatementsPanel';
 import {
   PayrollEntryDeleteConfirmModal,
   type PendingPayrollDeleteTarget,
@@ -291,7 +292,9 @@ export function AttendancePayrollView({
   const [payrollYear, setPayrollYear] = useState(today.slice(0, 4));
   const [periodStart, setPeriodStart] = useState('');
   const [periodEnd, setPeriodEnd] = useState('');
-  const [payrollSubView, setPayrollSubView] = useState<'ledger' | 'period_breakdown' | 'audit'>('ledger');
+  const [payrollSubView, setPayrollSubView] = useState<
+    'ledger' | 'period_breakdown' | 'statements' | 'audit'
+  >('ledger');
   const [auditSearch, setAuditSearch] = useState('');
   const [auditTypeFilter, setAuditTypeFilter] = useState<'all' | PaymentDeletionRecordType>('all');
   const [breakdownGranularity, setBreakdownGranularity] =
@@ -1252,7 +1255,7 @@ export function AttendancePayrollView({
       </div>
 
       {/* Sub-navigation Tabs */}
-      <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-200/80 rounded-lg w-fit">
+      <div className="flex items-center gap-1 p-1 bg-slate-200/80 rounded-lg overflow-x-auto max-w-full sm:w-fit">
         {[
           { id: 'attendance' as const, label: 'Tower Attendance', icon: CalendarCheck },
           { id: 'employee_card' as const, label: 'Employee Attendance Card', icon: IdCard },
@@ -1271,7 +1274,7 @@ export function AttendancePayrollView({
               type="button"
               onClick={() => setActiveTab(tab.id)}
               aria-pressed={active}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+              className={`inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap shrink-0 ${
                 active
                   ? 'bg-slate-900 text-white shadow-sm'
                   : 'text-slate-700 hover:bg-white/60 hover:text-slate-900'
@@ -1290,7 +1293,7 @@ export function AttendancePayrollView({
           {/* Controls + Tower Filter */}
           <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-4">
             <div className="flex flex-wrap items-end justify-between gap-4">
-              <div className="flex flex-wrap items-end gap-3">
+              <div className="grid grid-cols-1 sm:flex sm:flex-wrap sm:items-end gap-3 w-full sm:w-auto">
                 <div>
                   <label htmlFor="att-date" className="block text-xs font-medium text-slate-500 mb-1">
                     Attendance Date
@@ -1300,7 +1303,7 @@ export function AttendancePayrollView({
                     type="date"
                     value={selectedDate}
                     onChange={(e) => setSelectedDate(e.target.value)}
-                    className="px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-md"
+                    className="w-full sm:w-auto px-3 py-2 sm:py-1.5 text-sm font-mono border border-slate-300 rounded-md"
                   />
                 </div>
 
@@ -1315,7 +1318,7 @@ export function AttendancePayrollView({
                       setSelectedProjectId(e.target.value);
                       setSelectedTowerId('all');
                     }}
-                    className="px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-md"
+                    className="w-full sm:w-auto px-3 py-2 sm:py-1.5 text-sm bg-white border border-slate-300 rounded-md"
                   >
                     <option value="all">All Projects</option>
                     {projects.map((p) => (
@@ -1334,7 +1337,7 @@ export function AttendancePayrollView({
                     id="att-tower"
                     value={selectedTowerId}
                     onChange={(e) => setSelectedTowerId(e.target.value)}
-                    className="px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-md"
+                    className="w-full sm:w-auto px-3 py-2 sm:py-1.5 text-sm bg-white border border-slate-300 rounded-md"
                   >
                     <option value="all">All Towers ({availableAttendanceTowers.length})</option>
                     {availableAttendanceTowers.map((t) => (
@@ -1498,7 +1501,296 @@ export function AttendancePayrollView({
             </div>
           )}
 
-          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+          {/* Mobile Touch-Friendly Attendance Cards */}
+          <div className="md:hidden space-y-3" data-testid="mobile-attendance-cards">
+            {scopedDailyEmployees.length === 0 ? (
+              <div className="bg-white border border-slate-200 rounded-lg p-6 text-center text-sm text-slate-500">
+                No active crew currently allocated to this Project / Tower filter. Use &ldquo;Allocate Crew to Tower&rdquo; in Workforce or select &ldquo;All Towers&rdquo;.
+              </div>
+            ) : (
+              scopedDailyEmployees.map((emp) => {
+                const rec = dateAttendanceRecords.find((a) => a.employeeId === emp.id);
+                const currentStatus = rec?.status;
+                const otHours = rec?.overtimeHours ?? 0;
+                const earned = (rec?.dailyWageEarned ?? 0) + (rec?.overtimePayEarned ?? 0);
+                const isLockedForUser = Boolean(rec) && isSupervisor;
+                const effectiveProjId =
+                  selectedProjectId !== 'all'
+                    ? selectedProjectId
+                    : emp.currentProjectId || projects[0]?.id || '';
+                const effectiveTowerId =
+                  selectedTowerId !== 'all' ? selectedTowerId : emp.currentTowerId || undefined;
+                const workedInfo = computeWorkedHoursFromInOut(rec?.inTime, rec?.outTime);
+
+                return (
+                  <div
+                    key={`mob-${emp.id}`}
+                    data-testid={`mobile-att-card-${emp.id}`}
+                    className="bg-white border border-slate-200 rounded-lg p-3.5 space-y-3"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-xs font-bold text-orange-700">
+                            {emp.empCode}
+                          </span>
+                          <span className="text-sm font-semibold text-slate-900 truncate">
+                            {emp.fullName}
+                          </span>
+                        </div>
+                        <div className="text-xs text-slate-500 mt-0.5 truncate">
+                          {emp.role}
+                          {!hideSalary ? ` · ${formatINR(emp.dailyRate)}/day` : ''}
+                          {emp.currentTowerName ? ` · ${emp.currentTowerName}` : ''}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {rec ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => openEditAttendanceModal(emp, selectedDate, rec)}
+                              aria-label={`Edit mobile attendance for ${emp.fullName}`}
+                              className="inline-flex items-center gap-1 min-h-[36px] px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-300 rounded-md hover:bg-slate-100"
+                            >
+                              <Pencil className="w-3 h-3" aria-hidden="true" />
+                              <span>Edit</span>
+                            </button>
+                            {isAdmin && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPendingPayrollDelete({
+                                    kind: 'attendance',
+                                    id: rec.id,
+                                    date: selectedDate,
+                                    employeeId: emp.id,
+                                    title: 'Delete Wrong Attendance Entry',
+                                    summary: `${emp.fullName} (${emp.empCode}) · ${ATTENDANCE_STATUS_LABELS[rec.status]} on ${selectedDate}`,
+                                    amountText: !hideSalary
+                                      ? formatINR((rec.dailyWageEarned || 0) + (rec.overtimePayEarned || 0))
+                                      : undefined,
+                                  })
+                                }
+                                aria-label={`Delete mobile attendance for ${emp.fullName}`}
+                                className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center text-slate-400 hover:text-red-700 rounded-md hover:bg-red-50"
+                              >
+                                <Trash2 className="w-4 h-4" aria-hidden="true" />
+                              </button>
+                            )}
+                          </>
+                        ) : (
+                          <span className="text-[11px] font-medium text-emerald-700">Open</span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2">
+                      {(
+                        [
+                          { id: 'present', label: 'Present', cls: 'bg-emerald-700 text-white border-emerald-700' },
+                          { id: 'half_day', label: 'Half Day', cls: 'bg-amber-600 text-white border-amber-600' },
+                          { id: 'absent', label: 'Absent', cls: 'bg-red-700 text-white border-red-700' },
+                        ] as const
+                      ).map((btn) => {
+                        const selected = currentStatus === btn.id;
+                        return (
+                          <button
+                            key={btn.id}
+                            type="button"
+                            disabled={isLockedForUser}
+                            aria-label={`Mobile mark ${emp.fullName} as ${btn.label}`}
+                            onClick={async () => {
+                              setAttActionError('');
+                              try {
+                                await markAttendance({
+                                  date: selectedDate,
+                                  employeeId: emp.id,
+                                  projectId: effectiveProjId,
+                                  towerId: effectiveTowerId,
+                                  status: btn.id,
+                                  inTime:
+                                    btn.id === 'absent'
+                                      ? ''
+                                      : rec?.inTime || getCurrentHHMM(),
+                                  outTime: btn.id === 'absent' ? '' : rec?.outTime || '',
+                                  overtimeHours: btn.id === 'absent' ? 0 : otHours,
+                                });
+                              } catch (err) {
+                                setAttActionError(
+                                  err instanceof Error ? err.message : 'Attendance action blocked.'
+                                );
+                              }
+                            }}
+                            className={`min-h-[44px] px-2 py-2 text-xs font-semibold rounded-md border transition-colors disabled:opacity-65 ${
+                              selected
+                                ? btn.cls
+                                : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                            }`}
+                          >
+                            {btn.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {rec && currentStatus !== 'absent' && (
+                      <div className="pt-2.5 border-t border-slate-100 space-y-2.5">
+                        <div className="grid grid-cols-2 gap-2">
+                          <div>
+                            <label className="block text-[10px] font-medium text-slate-500 mb-0.5">
+                              In Time
+                            </label>
+                            <input
+                              type="time"
+                              aria-label={`Mobile in time for ${emp.fullName}`}
+                              value={rec.inTime || ''}
+                              disabled={isLockedForUser}
+                              onChange={async (e) => {
+                                setAttActionError('');
+                                try {
+                                  await markAttendance({
+                                    date: selectedDate,
+                                    employeeId: emp.id,
+                                    projectId: effectiveProjId,
+                                    towerId: effectiveTowerId,
+                                    status: currentStatus || 'present',
+                                    inTime: e.target.value,
+                                    outTime: rec.outTime || '',
+                                    overtimeHours: otHours,
+                                  });
+                                } catch (err) {
+                                  setAttActionError(
+                                    err instanceof Error ? err.message : 'Attendance action blocked.'
+                                  );
+                                }
+                              }}
+                              className="w-full min-h-[38px] px-2 py-1 text-xs font-mono border border-slate-300 rounded disabled:bg-slate-100"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] font-medium text-slate-500 mb-0.5">
+                              Out Time
+                            </label>
+                            <input
+                              type="time"
+                              aria-label={`Mobile out time for ${emp.fullName}`}
+                              value={rec.outTime || ''}
+                              disabled={isLockedForUser}
+                              onChange={async (e) => {
+                                setAttActionError('');
+                                try {
+                                  await markAttendance({
+                                    date: selectedDate,
+                                    employeeId: emp.id,
+                                    projectId: effectiveProjId,
+                                    towerId: effectiveTowerId,
+                                    status: currentStatus || 'present',
+                                    inTime: rec.inTime || '',
+                                    outTime: e.target.value,
+                                    overtimeHours: otHours,
+                                  });
+                                } catch (err) {
+                                  setAttActionError(
+                                    err instanceof Error ? err.message : 'Attendance action blocked.'
+                                  );
+                                }
+                              }}
+                              className="w-full min-h-[38px] px-2 py-1 text-xs font-mono border border-slate-300 rounded disabled:bg-slate-100"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <label className="text-[11px] font-medium text-slate-600">
+                              OT Hrs:
+                            </label>
+                            <input
+                              type="number"
+                              min="0"
+                              max="16"
+                              step="0.5"
+                              aria-label={`Mobile overtime hours for ${emp.fullName}`}
+                              value={otHours}
+                              disabled={isLockedForUser}
+                              onChange={async (e) => {
+                                setAttActionError('');
+                                try {
+                                  await markAttendance({
+                                    date: selectedDate,
+                                    employeeId: emp.id,
+                                    projectId: effectiveProjId,
+                                    towerId: effectiveTowerId,
+                                    status: currentStatus || 'present',
+                                    inTime: rec.inTime || '',
+                                    outTime: rec.outTime || '',
+                                    overtimeHours: Number(e.target.value) || 0,
+                                  });
+                                } catch (err) {
+                                  setAttActionError(
+                                    err instanceof Error ? err.message : 'Attendance action blocked.'
+                                  );
+                                }
+                              }}
+                              className="w-16 min-h-[36px] px-2 py-1 text-right text-xs font-mono border border-slate-300 rounded disabled:bg-slate-100"
+                            />
+                            {workedInfo.valid && (
+                              <span className="text-[11px] font-mono text-slate-500">
+                                {workedInfo.totalHours}h
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-2">
+                            {!rec.outTime && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  setAttActionError('');
+                                  try {
+                                    await punchAttendanceOut({
+                                      attendanceId: rec.id,
+                                      employeeId: emp.id,
+                                      date: selectedDate,
+                                      outTime: getCurrentHHMM(),
+                                    });
+                                  } catch (err) {
+                                    setAttActionError(
+                                      err instanceof Error ? err.message : 'Could not punch out.'
+                                    );
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1 min-h-[36px] px-2.5 py-1 text-xs font-semibold text-amber-900 bg-amber-100 border border-amber-300 rounded hover:bg-amber-200"
+                              >
+                                <LogOut className="w-3 h-3" aria-hidden="true" />
+                                <span>Check Out</span>
+                              </button>
+                            )}
+                            {!hideSalary && (
+                              <span className="font-mono text-sm font-bold text-slate-900 tabular-nums">
+                                {formatINR(earned)}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {rec?.editReason && (
+                      <div className="text-[11px] text-amber-800">
+                        Edited: {rec.editReason}
+                        {rec.editedByName ? ` (${rec.editedByName})` : ''}
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          <div className="hidden md:block bg-white border border-slate-200 rounded-lg overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse">
                 <thead>
@@ -1812,12 +2104,12 @@ export function AttendancePayrollView({
               {/* Selector Bar + Employee Summary Card */}
               <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-4">
                 <div className="flex flex-wrap items-end justify-between gap-3 pb-3 border-b border-slate-100">
-                  <div className="flex flex-wrap items-end gap-3">
-                    <div>
+                  <div className="flex flex-wrap items-end gap-3 w-full sm:w-auto min-w-0">
+                    <div className="w-full sm:w-auto min-w-0">
                       <label htmlFor="card-emp-select" className="block text-xs font-medium text-slate-500 mb-1">
                         Select Employee
                       </label>
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex items-center gap-1.5 w-full min-w-0">
                         <button
                           type="button"
                           aria-label="Previous employee"
@@ -1826,7 +2118,7 @@ export function AttendancePayrollView({
                             if (idx > 0) setCardEmpId(employees[idx - 1].id);
                             else if (employees.length > 0) setCardEmpId(employees[employees.length - 1].id);
                           }}
-                          className="p-1.5 text-slate-600 bg-slate-50 border border-slate-300 rounded-md hover:bg-slate-100"
+                          className="p-2 sm:p-1.5 text-slate-600 bg-slate-50 border border-slate-300 rounded-md hover:bg-slate-100 shrink-0"
                         >
                           <ChevronLeft className="w-4 h-4" />
                         </button>
@@ -1834,7 +2126,7 @@ export function AttendancePayrollView({
                           id="card-emp-select"
                           value={cardEmployee.id}
                           onChange={(e) => setCardEmpId(e.target.value)}
-                          className="px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-md min-w-[240px]"
+                          className="flex-1 min-w-0 sm:min-w-[240px] max-w-full px-3 py-2 sm:py-1.5 text-sm bg-white border border-slate-300 rounded-md truncate"
                         >
                           {employees.map((emp) => (
                             <option key={emp.id} value={emp.id}>
@@ -1850,14 +2142,14 @@ export function AttendancePayrollView({
                             if (idx >= 0 && idx < employees.length - 1) setCardEmpId(employees[idx + 1].id);
                             else if (employees.length > 0) setCardEmpId(employees[0].id);
                           }}
-                          className="p-1.5 text-slate-600 bg-slate-50 border border-slate-300 rounded-md hover:bg-slate-100"
+                          className="p-2 sm:p-1.5 text-slate-600 bg-slate-50 border border-slate-300 rounded-md hover:bg-slate-100 shrink-0"
                         >
                           <ChevronRight className="w-4 h-4" />
                         </button>
                       </div>
                     </div>
 
-                    <div>
+                    <div className="w-full sm:w-auto">
                       <label htmlFor="card-month" className="block text-xs font-medium text-slate-500 mb-1">
                         Card Month
                       </label>
@@ -1872,7 +2164,7 @@ export function AttendancePayrollView({
                             setCardSelectedDate(`${nextMonth}-01`);
                           }
                         }}
-                        className="px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-md"
+                        className="w-full sm:w-auto px-3 py-2 sm:py-1.5 text-sm font-mono border border-slate-300 rounded-md"
                       />
                     </div>
                   </div>
@@ -2153,7 +2445,7 @@ export function AttendancePayrollView({
                     </div>
 
                     {/* Weekday Header */}
-                    <div className="grid grid-cols-7 gap-1.5 text-center text-[11px] font-semibold text-slate-500 pb-1">
+                    <div className="grid grid-cols-7 gap-1 sm:gap-1.5 text-center text-[11px] font-semibold text-slate-500 pb-1">
                       {['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((wd) => (
                         <div key={wd} className={wd === 'Sun' ? 'text-amber-700' : ''}>
                           {wd}
@@ -2162,9 +2454,9 @@ export function AttendancePayrollView({
                     </div>
 
                     {/* Day Tiles */}
-                    <div className="grid grid-cols-7 gap-1.5">
+                    <div className="grid grid-cols-7 gap-1 sm:gap-1.5">
                       {Array.from({ length: employeeCardData.mondayOffset }).map((_, i) => (
-                        <div key={`pad_${i}`} className="min-h-[88px] rounded-md bg-slate-50/40" aria-hidden="true" />
+                        <div key={`pad_${i}`} className="min-h-[64px] sm:min-h-[88px] rounded-md bg-slate-50/40" aria-hidden="true" />
                       ))}
                       {employeeCardData.days.map((cell) => {
                         const isSelected = cell.date === cardSelectedDate;
@@ -2207,14 +2499,14 @@ export function AttendancePayrollView({
                                 ? `, taken ${formatINR(cell.advancesTakenTotal)}`
                                 : ''
                             })`}
-                            className={`min-h-[88px] p-1.5 rounded-md border text-left flex flex-col justify-between transition-all ${statusBg} ${
+                            className={`min-h-[64px] sm:min-h-[88px] p-1 sm:p-1.5 rounded-md border text-left flex flex-col justify-between transition-all ${statusBg} ${
                               isSelected ? 'ring-2 ring-orange-700 ring-offset-1' : ''
                             }`}
                           >
                             <div className="flex items-center justify-between w-full">
-                              <span className="font-mono text-xs font-bold tabular-nums">{cell.day}</span>
+                              <span className="font-mono text-[11px] sm:text-xs font-bold tabular-nums">{cell.day}</span>
                               <span
-                                className={`font-mono text-[10px] font-bold px-1 rounded ${
+                                className={`font-mono text-[9px] sm:text-[10px] font-bold px-1 rounded ${
                                   cell.status === 'present'
                                     ? 'bg-emerald-700 text-white'
                                     : cell.status === 'half_day'
@@ -2229,7 +2521,7 @@ export function AttendancePayrollView({
                             </div>
                             <div className="space-y-0.5 w-full overflow-hidden">
                               {(cell.record?.inTime || cell.record?.outTime) && (
-                                <div className="text-[9.5px] font-mono text-slate-600 truncate">
+                                <div className="hidden sm:block text-[9.5px] font-mono text-slate-600 truncate">
                                   {cell.record.inTime || '--:--'}→{cell.record.outTime || '--:--'}
                                 </div>
                               )}
@@ -3992,6 +4284,19 @@ export function AttendancePayrollView({
                     >
                       W / M / Y Summary
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => setPayrollSubView('statements')}
+                      aria-pressed={payrollSubView === 'statements'}
+                      data-testid="payroll-view-statements-btn"
+                      className={`px-2.5 py-1 text-xs font-semibold rounded ${
+                        payrollSubView === 'statements'
+                          ? 'bg-slate-900 text-white'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Payment Statements
+                    </button>
                     {isAdmin && (
                       <button
                         type="button"
@@ -4770,6 +5075,13 @@ export function AttendancePayrollView({
                 </div>
               );
             })()}
+
+            {/* SUB-VIEW C: DAILY / WEEKLY / MONTHLY / YEARLY PAYMENT STATEMENTS */}
+            {payrollSubView === 'statements' && (
+              <PaymentStatementsPanel
+                onOpenIndividualDetails={(empId) => setIndivDetailsEmpId(empId)}
+              />
+            )}
 
             {/* SUB-VIEW B: UNIFIED EMPLOYEE-WISE TABLE + EXPANDABLE ADVANCES & SETTLEMENTS */}
             {payrollSubView === 'ledger' && (

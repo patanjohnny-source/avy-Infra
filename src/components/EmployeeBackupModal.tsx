@@ -24,6 +24,7 @@ const ROLES: EmployeeRole[] = [
   'Material Shifting',
   'Supervisor',
   'Engineer',
+  'QC Checker',
 ];
 
 export function triggerJsonBackupDownload(filename: string, jsonText: string): void {

@@ -51,7 +51,7 @@ service cloud.firestore {
 
     function isValidCompanyProfile(data) {
       return data.keys().hasAll(['ownerId', 'companyName', 'tileZoneCatalog', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'companyName', 'tagline', 'address', 'hrContact', 'hrEmail', 'gstNumber', 'pfEstCode', 'esiCode', 'signatoryName', 'logoDataUrl', 'requireFinishBeforeNewWork', 'adminUsername', 'adminPassword', 'adminEditPin', 'supervisorCanEditAttendance', 'customAdvanceCategories', 'customExpenseCategories', 'weeklyExpenseBudget', 'idCardFrontBgDataUrl', 'idCardBackBgDataUrl', 'idCardBgColor', 'idCardHeaderColor', 'idCardAccentColor', 'idCardTextColor', 'idCardBgOpacity', 'quotationLetterheadBgDataUrl', 'quotationLetterheadOpacity', 'tileZoneCatalog', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'companyName', 'tagline', 'address', 'hrContact', 'hrEmail', 'gstNumber', 'pfEstCode', 'esiCode', 'signatoryName', 'logoDataUrl', 'requireFinishBeforeNewWork', 'adminUsername', 'adminPassword', 'adminEditPin', 'qcUsername', 'qcPassword', 'supervisorCanEditAttendance', 'customAdvanceCategories', 'customExpenseCategories', 'weeklyExpenseBudget', 'idCardFrontBgDataUrl', 'idCardBackBgDataUrl', 'idCardBgColor', 'idCardHeaderColor', 'idCardAccentColor', 'idCardTextColor', 'idCardBgOpacity', 'quotationLetterheadBgDataUrl', 'quotationLetterheadOpacity', 'customToolCatalog', 'tileZoneCatalog', 'createdAt', 'updatedAt'])
         && data.ownerId == request.auth.uid
         && isValidId(data.ownerId)
         && isValidString(data.companyName, 1, 120)
@@ -68,6 +68,8 @@ service cloud.firestore {
         && (!('adminUsername' in data) || isValidString(data.adminUsername, 0, 60))
         && (!('adminPassword' in data) || isValidString(data.adminPassword, 0, 80))
         && (!('adminEditPin' in data) || isValidString(data.adminEditPin, 0, 24))
+        && (!('qcUsername' in data) || isValidString(data.qcUsername, 0, 60))
+        && (!('qcPassword' in data) || isValidString(data.qcPassword, 0, 80))
         && (!('supervisorCanEditAttendance' in data) || data.supervisorCanEditAttendance is bool)
         && (!('customAdvanceCategories' in data) || (data.customAdvanceCategories is list && data.customAdvanceCategories.size() <= 30 && (data.customAdvanceCategories.size() == 0 || data.customAdvanceCategories[0] is string)))
         && (!('customExpenseCategories' in data) || (data.customExpenseCategories is list && data.customExpenseCategories.size() <= 30 && (data.customExpenseCategories.size() == 0 || data.customExpenseCategories[0] is string)))
@@ -81,6 +83,7 @@ service cloud.firestore {
         && (!('idCardBgOpacity' in data) || ((data.idCardBgOpacity is int || data.idCardBgOpacity is float) && data.idCardBgOpacity >= 0 && data.idCardBgOpacity <= 1))
         && (!('quotationLetterheadBgDataUrl' in data) || isValidString(data.quotationLetterheadBgDataUrl, 0, 240000))
         && (!('quotationLetterheadOpacity' in data) || ((data.quotationLetterheadOpacity is int || data.quotationLetterheadOpacity is float) && data.quotationLetterheadOpacity >= 0 && data.quotationLetterheadOpacity <= 1))
+        && (!('customToolCatalog' in data) || (data.customToolCatalog is list && data.customToolCatalog.size() <= 40 && (data.customToolCatalog.size() == 0 || data.customToolCatalog[0] is string)))
         && data.tileZoneCatalog is list
         && data.tileZoneCatalog.size() >= 1
         && data.tileZoneCatalog.size() <= 40
@@ -157,7 +160,7 @@ service cloud.firestore {
         && isValidString(data.empCode, 3, 32)
         && data.empCode.matches('^[a-zA-Z0-9_\\-]+$')
         && isValidString(data.fullName, 1, 100)
-        && data.role in ['Mason', 'Helper', 'Material Shifting', 'Supervisor', 'Engineer']
+        && data.role in ['Mason', 'Helper', 'Material Shifting', 'Supervisor', 'Engineer', 'QC Checker']
         && isValidString(data.phone, 7, 24)
         && (!('alternatePhone' in data) || isValidString(data.alternatePhone, 0, 24))
         && (!('email' in data) || isValidString(data.email, 0, 120))
@@ -209,7 +212,7 @@ service cloud.firestore {
         && isValidId(data.employeeId)
         && isValidString(data.empCode, 1, 32)
         && isValidString(data.fullName, 1, 100)
-        && data.role in ['Mason', 'Helper', 'Material Shifting', 'Supervisor', 'Engineer']
+        && data.role in ['Mason', 'Helper', 'Material Shifting', 'Supervisor', 'Engineer', 'QC Checker']
         && isValidString(data.phone, 1, 24)
         && isValidDateStr(data.joiningDate)
         && isValidString(data.removedAt, 8, 40)
@@ -410,7 +413,7 @@ service cloud.firestore {
         && isValidId(data.employeeId)
         && isValidString(data.empCode, 1, 32)
         && isValidString(data.fullName, 1, 100)
-        && data.role in ['Mason', 'Helper', 'Material Shifting', 'Supervisor', 'Engineer']
+        && data.role in ['Mason', 'Helper', 'Material Shifting', 'Supervisor', 'Engineer', 'QC Checker']
         && data.status in ['active', 'inactive']
         && isValidString(data.companyName, 1, 120)
         && isValidDateStr(data.joiningDate)
@@ -584,7 +587,7 @@ service cloud.firestore {
         && isValidDateStr(data.reportDate)
         && isValidString(data.reportedAt, 8, 40)
         && isValidString(data.reportedByName, 1, 100)
-        && data.reportedByRole in ['admin', 'supervisor']
+        && data.reportedByRole in ['admin', 'supervisor', 'qc']
         && (!('summaryNotes' in data) || isValidString(data.summaryNotes, 0, 600))
         && data.status in ['open', 'curing_in_progress', 'completed', 'rectified']
         && data.priority in ['low', 'medium', 'high']
@@ -609,6 +612,164 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidMachineryAllotment(data) {
+      return data.keys().hasAll(['ownerId', 'machineCode', 'machineType', 'machineName', 'employeeId', 'empCode', 'employeeName', 'employeeRole', 'projectId', 'projectName', 'allottedDate', 'status', 'spatakBladesUsed', 'cutterBladesUsed', 'mixerRodsUsed', 'mixerCarbonsUsed', 'cutterCarbonsUsed', 'grinderCarbonsUsed', 'grinderBladesUsed', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'machineCode', 'machineType', 'customToolName', 'machineName', 'spatakTileSizeMm', 'quantity', 'employeeId', 'empCode', 'employeeName', 'employeeRole', 'projectId', 'projectName', 'towerId', 'towerName', 'floorLabel', 'flatNumber', 'supervisorId', 'supervisorName', 'bulkIssueId', 'allottedDate', 'returnedDate', 'status', 'workingCondition', 'faultReason', 'faultReportedAt', 'faultReportedByName', 'faultReportedByRole', 'spatakBladesUsed', 'cutterBladesUsed', 'mixerRodsUsed', 'mixerCarbonsUsed', 'cutterCarbonsUsed', 'grinderCarbonsUsed', 'grinderBladesUsed', 'notes', 'createdAt', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && isValidString(data.machineCode, 1, 40)
+        && data.machineType in ['Tile Cutter Machine', 'Grinder', 'Spatak Machine', 'Chemical Mixer Machine', 'Other']
+        && (!('customToolName' in data) || isValidString(data.customToolName, 0, 80))
+        && isValidString(data.machineName, 1, 120)
+        && (!('spatakTileSizeMm' in data) || isValidString(data.spatakTileSizeMm, 0, 16))
+        && (!('quantity' in data) || (data.quantity is number && data.quantity >= 1 && data.quantity <= 500))
+        && isValidId(data.employeeId)
+        && isValidString(data.empCode, 1, 32)
+        && isValidString(data.employeeName, 1, 100)
+        && data.employeeRole in ['Mason', 'Helper', 'Material Shifting', 'Supervisor', 'Engineer', 'QC Checker']
+        && isValidId(data.projectId)
+        && isValidString(data.projectName, 1, 120)
+        && (!('towerId' in data) || isValidString(data.towerId, 0, 128))
+        && (!('towerName' in data) || isValidString(data.towerName, 0, 80))
+        && (!('floorLabel' in data) || isValidString(data.floorLabel, 0, 60))
+        && (!('flatNumber' in data) || isValidString(data.flatNumber, 0, 32))
+        && (!('supervisorId' in data) || isValidString(data.supervisorId, 0, 128))
+        && (!('supervisorName' in data) || isValidString(data.supervisorName, 0, 100))
+        && (!('bulkIssueId' in data) || isValidString(data.bulkIssueId, 0, 128))
+        && isValidDateStr(data.allottedDate)
+        && (!('returnedDate' in data) || isValidString(data.returnedDate, 0, 24))
+        && data.status in ['allotted', 'returned', 'maintenance']
+        && (!('workingCondition' in data) || data.workingCondition in ['working', 'not_working'])
+        && (!('faultReason' in data) || isValidString(data.faultReason, 0, 240))
+        && (!('faultReportedAt' in data) || isValidString(data.faultReportedAt, 0, 40))
+        && (!('faultReportedByName' in data) || isValidString(data.faultReportedByName, 0, 100))
+        && (!('faultReportedByRole' in data) || data.faultReportedByRole in ['admin', 'supervisor', 'employee', 'qc'])
+        && data.spatakBladesUsed is number && data.spatakBladesUsed >= 0 && data.spatakBladesUsed <= 5000
+        && data.cutterBladesUsed is number && data.cutterBladesUsed >= 0 && data.cutterBladesUsed <= 5000
+        && data.mixerRodsUsed is number && data.mixerRodsUsed >= 0 && data.mixerRodsUsed <= 5000
+        && data.mixerCarbonsUsed is number && data.mixerCarbonsUsed >= 0 && data.mixerCarbonsUsed <= 5000
+        && data.cutterCarbonsUsed is number && data.cutterCarbonsUsed >= 0 && data.cutterCarbonsUsed <= 5000
+        && data.grinderCarbonsUsed is number && data.grinderCarbonsUsed >= 0 && data.grinderCarbonsUsed <= 5000
+        && data.grinderBladesUsed is number && data.grinderBladesUsed >= 0 && data.grinderBladesUsed <= 5000
+        && (!('notes' in data) || isValidString(data.notes, 0, 400))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMachineryStockItem(data) {
+      return data.keys().hasAll(['ownerId', 'itemCategory', 'itemName', 'unitLabel', 'totalQuantity', 'workingQuantity', 'notWorkingQuantity', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'itemCategory', 'machineType', 'customToolName', 'spatakTileSizeMm', 'consumableKey', 'itemName', 'unitLabel', 'totalQuantity', 'workingQuantity', 'notWorkingQuantity', 'notes', 'updatedByName', 'createdAt', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.itemCategory in ['machine', 'consumable', 'custom_tool']
+        && (!('machineType' in data) || data.machineType in ['Tile Cutter Machine', 'Grinder', 'Spatak Machine', 'Chemical Mixer Machine', 'Other'])
+        && (!('customToolName' in data) || isValidString(data.customToolName, 0, 80))
+        && (!('spatakTileSizeMm' in data) || isValidString(data.spatakTileSizeMm, 0, 16))
+        && (!('consumableKey' in data) || data.consumableKey in ['spatak_blade', 'cutter_blade', 'mixer_rod', 'mixer_carbon', 'cutter_carbon', 'grinder_carbon', 'grinder_blade', 'custom'])
+        && isValidString(data.itemName, 1, 120)
+        && isValidString(data.unitLabel, 1, 24)
+        && data.totalQuantity is number && data.totalQuantity >= 0 && data.totalQuantity <= 100000
+        && data.workingQuantity is number && data.workingQuantity >= 0 && data.workingQuantity <= 100000
+        && data.notWorkingQuantity is number && data.notWorkingQuantity >= 0 && data.notWorkingQuantity <= 100000
+        && (!('notes' in data) || isValidString(data.notes, 0, 300))
+        && (!('updatedByName' in data) || isValidString(data.updatedByName, 0, 100))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSupervisorMachineryIssue(data) {
+      return data.keys().hasAll(['ownerId', 'issueCode', 'projectId', 'projectName', 'towerId', 'towerName', 'supervisorId', 'supervisorEmpCode', 'supervisorName', 'machineType', 'machineName', 'quantityIssued', 'notWorkingQuantity', 'spatakBladesIssued', 'cutterBladesIssued', 'mixerRodsIssued', 'mixerCarbonsIssued', 'cutterCarbonsIssued', 'grinderCarbonsIssued', 'grinderBladesIssued', 'issuedDate', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'issueCode', 'projectId', 'projectName', 'towerId', 'towerName', 'supervisorId', 'supervisorEmpCode', 'supervisorName', 'machineType', 'customToolName', 'spatakTileSizeMm', 'machineName', 'quantityIssued', 'notWorkingQuantity', 'spatakBladesIssued', 'cutterBladesIssued', 'mixerRodsIssued', 'mixerCarbonsIssued', 'cutterCarbonsIssued', 'grinderCarbonsIssued', 'grinderBladesIssued', 'customConsumableName', 'customConsumableIssued', 'issuedDate', 'status', 'notes', 'faultNotes', 'issuedByName', 'createdAt', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && isValidString(data.issueCode, 1, 40)
+        && isValidId(data.projectId)
+        && isValidString(data.projectName, 1, 120)
+        && isValidId(data.towerId)
+        && isValidString(data.towerName, 1, 80)
+        && isValidId(data.supervisorId)
+        && isValidString(data.supervisorEmpCode, 1, 32)
+        && isValidString(data.supervisorName, 1, 100)
+        && data.machineType in ['Tile Cutter Machine', 'Grinder', 'Spatak Machine', 'Chemical Mixer Machine', 'Other']
+        && (!('customToolName' in data) || isValidString(data.customToolName, 0, 80))
+        && (!('spatakTileSizeMm' in data) || isValidString(data.spatakTileSizeMm, 0, 16))
+        && isValidString(data.machineName, 1, 120)
+        && data.quantityIssued is number && data.quantityIssued >= 0 && data.quantityIssued <= 5000
+        && data.notWorkingQuantity is number && data.notWorkingQuantity >= 0 && data.notWorkingQuantity <= 5000
+        && data.spatakBladesIssued is number && data.spatakBladesIssued >= 0 && data.spatakBladesIssued <= 50000
+        && data.cutterBladesIssued is number && data.cutterBladesIssued >= 0 && data.cutterBladesIssued <= 50000
+        && data.mixerRodsIssued is number && data.mixerRodsIssued >= 0 && data.mixerRodsIssued <= 50000
+        && data.mixerCarbonsIssued is number && data.mixerCarbonsIssued >= 0 && data.mixerCarbonsIssued <= 50000
+        && data.cutterCarbonsIssued is number && data.cutterCarbonsIssued >= 0 && data.cutterCarbonsIssued <= 50000
+        && data.grinderCarbonsIssued is number && data.grinderCarbonsIssued >= 0 && data.grinderCarbonsIssued <= 50000
+        && data.grinderBladesIssued is number && data.grinderBladesIssued >= 0 && data.grinderBladesIssued <= 50000
+        && (!('customConsumableName' in data) || isValidString(data.customConsumableName, 0, 80))
+        && (!('customConsumableIssued' in data) || (data.customConsumableIssued is number && data.customConsumableIssued >= 0 && data.customConsumableIssued <= 50000))
+        && isValidDateStr(data.issuedDate)
+        && data.status in ['active', 'returned']
+        && (!('notes' in data) || isValidString(data.notes, 0, 400))
+        && (!('faultNotes' in data) || isValidString(data.faultNotes, 0, 300))
+        && (!('issuedByName' in data) || isValidString(data.issuedByName, 0, 100))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFlatMaterialPlan(data) {
+      return data.keys().hasAll(['ownerId', 'projectId', 'projectName', 'towerId', 'towerName', 'flatId', 'floorNumber', 'unitNumber', 'unitType', 'tileItems', 'tilesStatus', 'cementStatus', 'chemicalStatus', 'cementBagsCount', 'chemicalBagsCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'projectId', 'projectName', 'towerId', 'towerName', 'flatId', 'floorNumber', 'unitNumber', 'unitType', 'tileItems', 'tilesStatus', 'cementStatus', 'chemicalStatus', 'cementBagsCount', 'chemicalBagsCount', 'checkedByName', 'checkedDate', 'remarks', 'createdAt', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && isValidId(data.projectId)
+        && isValidString(data.projectName, 1, 120)
+        && isValidId(data.towerId)
+        && isValidString(data.towerName, 1, 80)
+        && isValidId(data.flatId)
+        && data.floorNumber is number && data.floorNumber >= -10 && data.floorNumber <= 150
+        && isValidString(data.unitNumber, 1, 24)
+        && isValidString(data.unitType, 1, 40)
+        && data.tileItems is list && data.tileItems.size() <= 30 && (data.tileItems.size() == 0 || data.tileItems[0] is map)
+        && data.tilesStatus in ['pending', 'partial', 'reached']
+        && data.cementStatus in ['pending', 'partial', 'reached']
+        && data.chemicalStatus in ['pending', 'partial', 'reached']
+        && data.cementBagsCount is number && data.cementBagsCount >= 0 && data.cementBagsCount <= 10000
+        && data.chemicalBagsCount is number && data.chemicalBagsCount >= 0 && data.chemicalBagsCount <= 10000
+        && (!('checkedByName' in data) || isValidString(data.checkedByName, 0, 100))
+        && (!('checkedDate' in data) || isValidString(data.checkedDate, 0, 24))
+        && (!('remarks' in data) || isValidString(data.remarks, 0, 400))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidQcInspection(data) {
+      return data.keys().hasAll(['ownerId', 'projectId', 'projectName', 'towerId', 'towerName', 'flatId', 'floorNumber', 'floorLabel', 'unitNumber', 'zoneKey', 'zoneLabel', 'inspectionDate', 'inspectedAt', 'inspectorName', 'inspectorRole', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'projectId', 'projectName', 'towerId', 'towerName', 'flatId', 'floorNumber', 'floorLabel', 'unitNumber', 'zoneKey', 'zoneLabel', 'inspectionDate', 'inspectedAt', 'inspectorName', 'inspectorRole', 'status', 'issueTitle', 'notes', 'photoReportId', 'annotatedPhotoDataUrl', 'rectifiedAt', 'rectifiedByName', 'createdAt', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && isValidId(data.projectId)
+        && isValidString(data.projectName, 1, 120)
+        && isValidId(data.towerId)
+        && isValidString(data.towerName, 1, 80)
+        && isValidId(data.flatId)
+        && data.floorNumber is number && data.floorNumber >= -10 && data.floorNumber <= 150
+        && isValidString(data.floorLabel, 1, 60)
+        && isValidString(data.unitNumber, 1, 24)
+        && isValidString(data.zoneKey, 1, 60)
+        && isValidString(data.zoneLabel, 1, 80)
+        && isValidDateStr(data.inspectionDate)
+        && isValidString(data.inspectedAt, 8, 40)
+        && isValidString(data.inspectorName, 1, 100)
+        && data.inspectorRole in ['admin', 'supervisor', 'qc']
+        && data.status in ['pass', 'issue_raised', 'rectified']
+        && (!('issueTitle' in data) || isValidString(data.issueTitle, 0, 140))
+        && (!('notes' in data) || isValidString(data.notes, 0, 600))
+        && (!('photoReportId' in data) || isValidString(data.photoReportId, 0, 128))
+        && (!('annotatedPhotoDataUrl' in data) || isValidString(data.annotatedPhotoDataUrl, 0, 440000))
+        && (!('rectifiedAt' in data) || isValidString(data.rectifiedAt, 0, 40))
+        && (!('rectifiedByName' in data) || isValidString(data.rectifiedByName, 0, 100))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // --- Collection Rules ---
 
     match /company_profiles/{profileId} {
@@ -622,7 +783,7 @@ service cloud.firestore {
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['companyName', 'tagline', 'address', 'hrContact', 'hrEmail', 'gstNumber', 'pfEstCode', 'esiCode', 'signatoryName', 'logoDataUrl', 'requireFinishBeforeNewWork', 'adminUsername', 'adminPassword', 'adminEditPin', 'supervisorCanEditAttendance', 'customAdvanceCategories', 'customExpenseCategories', 'weeklyExpenseBudget', 'idCardFrontBgDataUrl', 'idCardBackBgDataUrl', 'idCardBgColor', 'idCardHeaderColor', 'idCardAccentColor', 'idCardTextColor', 'idCardBgOpacity', 'quotationLetterheadBgDataUrl', 'quotationLetterheadOpacity', 'tileZoneCatalog', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['companyName', 'tagline', 'address', 'hrContact', 'hrEmail', 'gstNumber', 'pfEstCode', 'esiCode', 'signatoryName', 'logoDataUrl', 'requireFinishBeforeNewWork', 'adminUsername', 'adminPassword', 'adminEditPin', 'qcUsername', 'qcPassword', 'supervisorCanEditAttendance', 'customAdvanceCategories', 'customExpenseCategories', 'weeklyExpenseBudget', 'idCardFrontBgDataUrl', 'idCardBackBgDataUrl', 'idCardBgColor', 'idCardHeaderColor', 'idCardAccentColor', 'idCardTextColor', 'idCardBgOpacity', 'quotationLetterheadBgDataUrl', 'quotationLetterheadOpacity', 'customToolCatalog', 'tileZoneCatalog', 'updatedAt']);
       allow delete: if isValidId(profileId) && isOwnerResource();
     }
 
@@ -949,6 +1110,103 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['sortOrder', 'caption', 'annotatedPhotoDataUrl', 'annotationsJson', 'markerCount', 'updatedAt']);
       allow delete: if isValidId(itemId) && isOwnerResource();
+    }
+
+    match /machinery_allotments/{allotmentId} {
+      allow get: if isValidId(allotmentId) && isOwnerResource();
+      allow list: if isVerified() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(allotmentId) && isValidMachineryAllotment(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && ownsDoc('employees', incoming().employeeId)
+        && ownsDoc('projects', incoming().projectId);
+      allow update: if isVerified() && isValidId(allotmentId) && isValidMachineryAllotment(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && ownsDoc('employees', incoming().employeeId)
+        && ownsDoc('projects', incoming().projectId)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['machineType', 'customToolName', 'machineName', 'spatakTileSizeMm', 'quantity', 'employeeId', 'empCode', 'employeeName', 'employeeRole', 'projectId', 'projectName', 'towerId', 'towerName', 'floorLabel', 'flatNumber', 'supervisorId', 'supervisorName', 'bulkIssueId', 'allottedDate', 'returnedDate', 'status', 'workingCondition', 'faultReason', 'faultReportedAt', 'faultReportedByName', 'faultReportedByRole', 'spatakBladesUsed', 'cutterBladesUsed', 'mixerRodsUsed', 'mixerCarbonsUsed', 'cutterCarbonsUsed', 'grinderCarbonsUsed', 'grinderBladesUsed', 'notes', 'updatedAt']);
+      allow delete: if isValidId(allotmentId) && isOwnerResource();
+    }
+
+    match /machinery_stock/{stockId} {
+      allow get: if isValidId(stockId) && isOwnerResource();
+      allow list: if isVerified() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(stockId) && isValidMachineryStockItem(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(stockId) && isValidMachineryStockItem(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['itemCategory', 'machineType', 'customToolName', 'spatakTileSizeMm', 'consumableKey', 'itemName', 'unitLabel', 'totalQuantity', 'workingQuantity', 'notWorkingQuantity', 'notes', 'updatedByName', 'updatedAt']);
+      allow delete: if isValidId(stockId) && isOwnerResource();
+    }
+
+    match /supervisor_machinery_issues/{issueId} {
+      allow get: if isValidId(issueId) && isOwnerResource();
+      allow list: if isVerified() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(issueId) && isValidSupervisorMachineryIssue(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && ownsDoc('projects', incoming().projectId)
+        && ownsDoc('towers', incoming().towerId)
+        && ownsDoc('employees', incoming().supervisorId);
+      allow update: if isVerified() && isValidId(issueId) && isValidSupervisorMachineryIssue(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && ownsDoc('projects', incoming().projectId)
+        && ownsDoc('towers', incoming().towerId)
+        && ownsDoc('employees', incoming().supervisorId)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['projectId', 'projectName', 'towerId', 'towerName', 'supervisorId', 'supervisorEmpCode', 'supervisorName', 'machineType', 'customToolName', 'spatakTileSizeMm', 'machineName', 'quantityIssued', 'notWorkingQuantity', 'spatakBladesIssued', 'cutterBladesIssued', 'mixerRodsIssued', 'mixerCarbonsIssued', 'cutterCarbonsIssued', 'grinderCarbonsIssued', 'grinderBladesIssued', 'customConsumableName', 'customConsumableIssued', 'issuedDate', 'status', 'notes', 'faultNotes', 'updatedAt']);
+      allow delete: if isValidId(issueId) && isOwnerResource();
+    }
+
+    match /flat_material_plans/{planId} {
+      allow get: if isValidId(planId) && isOwnerResource();
+      allow list: if isVerified() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(planId) && isValidFlatMaterialPlan(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && ownsDoc('projects', incoming().projectId)
+        && ownsDoc('towers', incoming().towerId)
+        && ownsDoc('flats', incoming().flatId);
+      allow update: if isVerified() && isValidId(planId) && isValidFlatMaterialPlan(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().projectId == existing().projectId
+        && incoming().towerId == existing().towerId
+        && incoming().flatId == existing().flatId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['tileItems', 'tilesStatus', 'cementStatus', 'chemicalStatus', 'cementBagsCount', 'chemicalBagsCount', 'checkedByName', 'checkedDate', 'remarks', 'updatedAt']);
+      allow delete: if isValidId(planId) && isOwnerResource();
+    }
+
+    match /qc_inspections/{inspectionId} {
+      allow get: if isValidId(inspectionId) && isOwnerResource();
+      allow list: if isVerified() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(inspectionId) && isValidQcInspection(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && ownsDoc('projects', incoming().projectId)
+        && ownsDoc('towers', incoming().towerId)
+        && ownsDoc('flats', incoming().flatId);
+      allow update: if isVerified() && isValidId(inspectionId) && isValidQcInspection(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().projectId == existing().projectId
+        && incoming().towerId == existing().towerId
+        && incoming().flatId == existing().flatId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes', 'rectifiedAt', 'rectifiedByName', 'updatedAt']);
+      allow delete: if isValidId(inspectionId) && isOwnerResource();
     }
   }
 }

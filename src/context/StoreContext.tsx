@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   User,
   onAuthStateChanged,
@@ -10,7 +10,9 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   getDocs,
+  limit,
   onSnapshot,
   query,
   setDoc,
@@ -19,12 +21,17 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import {
+  COLLECTION_READ_LIMITS,
+  FIRESTORE_UPGRADE_URL,
   OperationType,
   auth,
   clampString,
   db,
+  extractReadableSyncError,
+  formatFirestoreQuotaNotice,
   googleProvider,
   handleFirestoreError,
+  isFirestoreQuotaError,
   sanitizeId,
   stripUndefinedDeep,
   testFirestoreConnection,
@@ -60,7 +67,16 @@ import type {
   EmployeeDocument,
   EmployeeRole,
   ExpenseCategory,
+  FlatMaterialPlan,
+  FlatTileRequirementItem,
   FlatUnit,
+  MachineryAllotment,
+  MachineryConsumableKey,
+  MachineryStatus,
+  MachineryStockItem,
+  MachineryType,
+  MachineryWorkingCondition,
+  MaterialArrivalStatus,
   PaymentDeletionAuditLog,
   PaymentMode,
   PhotoInspectionReport,
@@ -69,9 +85,13 @@ import type {
   PhotoReportStatus,
   PhotoReportType,
   Project,
+  QcCheckStatus,
+  QcInspectionRecord,
   RemovedEmployeeBackup,
   SettlementEntry,
   SiteExpense,
+  SpatakSizeMm,
+  SupervisorMachineryIssue,
   TeamMessage,
   TeamMessageActorRole,
   TeamMessageChannelType,
@@ -82,6 +102,14 @@ import type {
   WorkAssignment,
   ZoneStatus,
 } from '../types/avy';
+import { createDefaultTileRequirementItems } from '../utils/flatMaterials';
+import {
+  DEFAULT_CUSTOM_TOOLS,
+  computeIssueConditionCounts,
+  generateMachineCode,
+  generateSupervisorIssueCode,
+  validateEmployeeOnlyAllotment,
+} from '../utils/machinery';
 import {
   buildRemovedEmployeeBackup,
   prepareEmployeeRestorePayload,
@@ -145,9 +173,22 @@ import {
   generateQrPassToken,
 } from '../utils/qrProfile';
 import { ADMIN_ACTOR_ID } from '../utils/messenger';
+import {
+  type EffectiveDatabaseBackend,
+  type HostingerDbStatus,
+  type StorageModePreference,
+  authenticateHostingerGoogle,
+  authenticateHostingerLogin,
+  fetchHostingerBranding,
+  fetchHostingerDbStatus,
+  loadHostingerWorkspace,
+  resolveEffectiveDatabaseBackend,
+  saveHostingerWorkspace,
+} from '../utils/hostingerSync';
 
 const LOCAL_STORAGE_KEY = 'avy_infra_workspace_v1';
 const AUTH_SESSION_KEY = 'avy_infra_auth_session_v1';
+const STORAGE_MODE_KEY = 'avy_infra_storage_mode_v1';
 
 function loadInitialSession(): WorkspaceSession | null {
   try {
@@ -162,7 +203,13 @@ function loadInitialSession(): WorkspaceSession | null {
     const raw = sessionStorage.getItem(AUTH_SESSION_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as WorkspaceSession;
-    if (parsed && (parsed.role === 'admin' || parsed.role === 'supervisor' || parsed.role === 'employee')) {
+    if (
+      parsed &&
+      (parsed.role === 'admin' ||
+        parsed.role === 'supervisor' ||
+        parsed.role === 'employee' ||
+        parsed.role === 'qc')
+    ) {
       return {
         ...parsed,
         assignedTowerIds: Array.isArray(parsed.assignedTowerIds) ? parsed.assignedTowerIds : [],
@@ -233,6 +280,9 @@ function loadLocalWorkspace(): WorkspaceSnapshot {
               parsed.companyProfile.tileZoneCatalog.length > 0
                 ? parsed.companyProfile.tileZoneCatalog
                 : defaultProfile.tileZoneCatalog,
+            customToolCatalog: Array.isArray(parsed.companyProfile.customToolCatalog)
+              ? parsed.companyProfile.customToolCatalog
+              : defaultProfile.customToolCatalog,
           }
         : defaultProfile,
       projects: parsed.projects || [],
@@ -272,6 +322,15 @@ function loadLocalWorkspace(): WorkspaceSnapshot {
         : [],
       photoReports: Array.isArray(parsed.photoReports) ? parsed.photoReports : [],
       photoReportItems: Array.isArray(parsed.photoReportItems) ? parsed.photoReportItems : [],
+      machineryAllotments: Array.isArray(parsed.machineryAllotments) ? parsed.machineryAllotments : [],
+      machineryStock: Array.isArray(parsed.machineryStock)
+        ? parsed.machineryStock
+        : createSeedWorkspace('local-avy-infra').machineryStock,
+      supervisorMachineryIssues: Array.isArray(parsed.supervisorMachineryIssues)
+        ? parsed.supervisorMachineryIssues
+        : [],
+      flatMaterialPlans: Array.isArray(parsed.flatMaterialPlans) ? parsed.flatMaterialPlans : [],
+      qcInspections: Array.isArray(parsed.qcInspections) ? parsed.qcInspections : [],
     };
   } catch {
     return createSeedWorkspace('local-avy-infra');
@@ -281,15 +340,36 @@ function loadLocalWorkspace(): WorkspaceSnapshot {
 interface StoreContextValue extends WorkspaceSnapshot {
   user: User | null;
   authReady: boolean;
+  googleSignedIn: boolean;
   cloudConnected: boolean;
   cloudLoading: boolean;
   syncError: string | null;
+  firestoreQuotaExceeded: boolean;
+  firestoreUpgradeUrl: string;
+  retryCloudSync: () => void;
+  effectiveBackend: EffectiveDatabaseBackend;
+  dbStatus: HostingerDbStatus | null;
+  dbToken: string | null;
+  mysqlSyncing: boolean;
+  mysqlVersion: number;
+  mysqlLastSavedAt: string | null;
+  storagePreference: StorageModePreference;
+  setStoragePreference: (pref: StorageModePreference) => void;
+  refreshDbStatus: () => Promise<HostingerDbStatus | null>;
+  refreshFromHostingerMySql: () => Promise<void>;
+  syncHostingerToGoogleCloud: () => Promise<void>;
+  importGoogleCloudToHostingerMySql: () => Promise<void>;
   session: WorkspaceSession | null;
   loginWithCredentials: (
     role: AuthRole,
     identifier: string,
     secret: string
   ) => { ok: boolean; error?: string };
+  loginWithWorkspaceAuth: (
+    role: AuthRole,
+    identifier: string,
+    secret: string
+  ) => Promise<{ ok: boolean; error?: string }>;
   logoutSession: () => Promise<void>;
   signInWithGoogle: () => Promise<void>;
   signOutUser: () => Promise<void>;
@@ -788,6 +868,169 @@ interface StoreContextValue extends WorkspaceSnapshot {
   ) => Promise<void>;
   deletePhotoInspectionReport: (reportId: string) => Promise<void>;
   deletePhotoReportItem: (reportId: string, itemId: string) => Promise<void>;
+
+  // Machinery Stock, Custom Tools, Supervisor Bulk Issues & Crew Allotments
+  addCustomToolType: (toolName: string) => Promise<string[]>;
+  removeCustomToolType: (toolName: string) => Promise<string[]>;
+  upsertMachineryStockItem: (input: {
+    stockId?: string;
+    itemCategory: 'machine' | 'consumable' | 'custom_tool';
+    machineType?: MachineryType;
+    customToolName?: string;
+    spatakTileSizeMm?: SpatakSizeMm;
+    consumableKey?: MachineryConsumableKey;
+    itemName: string;
+    unitLabel: string;
+    totalQuantity: number;
+    workingQuantity: number;
+    notWorkingQuantity: number;
+    notes?: string;
+  }) => Promise<MachineryStockItem>;
+  deleteMachineryStockItem: (stockId: string) => Promise<void>;
+  issueBulkMachineryToSupervisor: (input: {
+    projectId: string;
+    towerId: string;
+    supervisorId: string;
+    machineType: MachineryType;
+    customToolName?: string;
+    spatakTileSizeMm?: SpatakSizeMm;
+    machineName: string;
+    quantityIssued: number;
+    notWorkingQuantity?: number;
+    spatakBladesIssued?: number;
+    cutterBladesIssued?: number;
+    mixerRodsIssued?: number;
+    mixerCarbonsIssued?: number;
+    cutterCarbonsIssued?: number;
+    grinderCarbonsIssued?: number;
+    grinderBladesIssued?: number;
+    customConsumableName?: string;
+    customConsumableIssued?: number;
+    issuedDate: string;
+    notes?: string;
+  }) => Promise<SupervisorMachineryIssue>;
+  updateSupervisorBulkIssue: (
+    issueId: string,
+    patch: Partial<{
+      quantityIssued: number;
+      notWorkingQuantity: number;
+      spatakBladesIssued: number;
+      cutterBladesIssued: number;
+      mixerRodsIssued: number;
+      mixerCarbonsIssued: number;
+      cutterCarbonsIssued: number;
+      grinderCarbonsIssued: number;
+      grinderBladesIssued: number;
+      customConsumableName: string;
+      customConsumableIssued: number;
+      status: 'active' | 'returned';
+      notes: string;
+      faultNotes: string;
+    }>
+  ) => Promise<void>;
+  deleteSupervisorBulkIssue: (issueId: string) => Promise<void>;
+  addMachineryAllotment: (input: {
+    machineType: MachineryType;
+    customToolName?: string;
+    machineName: string;
+    spatakTileSizeMm?: SpatakSizeMm;
+    quantity?: number;
+    employeeId: string;
+    projectId: string;
+    towerId?: string;
+    floorLabel?: string;
+    flatNumber?: string;
+    supervisorId?: string;
+    supervisorName?: string;
+    bulkIssueId?: string;
+    allottedDate: string;
+    status?: MachineryStatus;
+    workingCondition?: MachineryWorkingCondition;
+    faultReason?: string;
+    spatakBladesUsed?: number;
+    cutterBladesUsed?: number;
+    mixerRodsUsed?: number;
+    mixerCarbonsUsed?: number;
+    cutterCarbonsUsed?: number;
+    grinderCarbonsUsed?: number;
+    grinderBladesUsed?: number;
+    notes?: string;
+  }) => Promise<MachineryAllotment>;
+  updateMachineryUsage: (
+    allotmentId: string,
+    patch: Partial<{
+      machineType: MachineryType;
+      customToolName: string;
+      machineName: string;
+      spatakTileSizeMm: SpatakSizeMm;
+      quantity: number;
+      employeeId: string;
+      projectId: string;
+      towerId: string;
+      floorLabel: string;
+      flatNumber: string;
+      supervisorId: string;
+      supervisorName: string;
+      bulkIssueId: string;
+      allottedDate: string;
+      returnedDate: string;
+      status: MachineryStatus;
+      workingCondition: MachineryWorkingCondition;
+      faultReason: string;
+      spatakBladesUsed: number;
+      cutterBladesUsed: number;
+      mixerRodsUsed: number;
+      mixerCarbonsUsed: number;
+      cutterCarbonsUsed: number;
+      grinderCarbonsUsed: number;
+      grinderBladesUsed: number;
+      notes: string;
+    }>
+  ) => Promise<void>;
+  reportMachineryWorkingStatus: (input: {
+    allotmentId: string;
+    workingCondition: MachineryWorkingCondition;
+    faultReason?: string;
+  }) => Promise<void>;
+  returnMachineryAllotment: (allotmentId: string, returnedDate?: string) => Promise<void>;
+  deleteMachineryAllotment: (allotmentId: string) => Promise<void>;
+
+  // Flat Tile & Material Readiness
+  upsertFlatMaterialPlan: (input: {
+    flatId: string;
+    tileItems: FlatTileRequirementItem[];
+    tilesStatus: MaterialArrivalStatus;
+    cementStatus: MaterialArrivalStatus;
+    chemicalStatus: MaterialArrivalStatus;
+    cementBagsCount: number;
+    chemicalBagsCount: number;
+    checkedDate?: string;
+    remarks?: string;
+  }) => Promise<FlatMaterialPlan>;
+  applyFlatMaterialTemplateToFlats: (input: {
+    sourceFlatId: string;
+    targetFlatIds: string[];
+  }) => Promise<{ updatedCount: number }>;
+
+  // QC Floor & Flat Inspections
+  saveQcInspection: (input: {
+    flatId: string;
+    zoneKey: string;
+    zoneLabel: string;
+    inspectionDate: string;
+    status: QcCheckStatus;
+    issueTitle?: string;
+    notes: string;
+    photoReportId?: string;
+    annotatedPhotoDataUrl?: string;
+    priority?: PhotoReportPriority;
+  }) => Promise<QcInspectionRecord>;
+  updateQcInspectionStatus: (
+    inspectionId: string,
+    status: QcCheckStatus,
+    resolvedNote?: string
+  ) => Promise<void>;
+  deleteQcInspection: (inspectionId: string) => Promise<void>;
 }
 
 const StoreContext = createContext<StoreContextValue | null>(null);
@@ -797,10 +1040,132 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [authReady, setAuthReady] = useState(false);
   const [cloudLoading, setCloudLoading] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const [firestoreQuotaExceeded, setFirestoreQuotaExceeded] = useState(false);
+  const [cloudSyncNonce, setCloudSyncNonce] = useState(0);
   const [workspace, setWorkspace] = useState<WorkspaceSnapshot>(() => loadLocalWorkspace());
   const [session, setSession] = useState<WorkspaceSession | null>(() => loadInitialSession());
+  const [dbStatus, setDbStatus] = useState<HostingerDbStatus | null>(null);
+  const [dbToken, setDbToken] = useState<string | null>(null);
+  const [mysqlSyncing, setMysqlSyncing] = useState(false);
+  const [mysqlVersion, setMysqlVersion] = useState(0);
+  const [mysqlLastSavedAt, setMysqlLastSavedAt] = useState<string | null>(null);
+  const [storagePreference, setStoragePreferenceState] = useState<StorageModePreference>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_MODE_KEY);
+      if (saved === 'hostinger_mysql' || saved === 'google_cloud' || saved === 'auto') {
+        return saved;
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+    return 'auto';
+  });
 
-  const cloudConnected = Boolean(user && user.emailVerified);
+  const lastMySqlSyncedJsonRef = useRef<string>('');
+  const mysqlSavingRef = useRef<boolean>(false);
+  const effectiveBackendRef = useRef<EffectiveDatabaseBackend>('local');
+
+  const setStoragePreference = useCallback((pref: StorageModePreference) => {
+    setStoragePreferenceState(pref);
+    try {
+      localStorage.setItem(STORAGE_MODE_KEY, pref);
+    } catch {
+      // Ignore storage write errors
+    }
+  }, []);
+
+  const googleSignedIn = Boolean(user && user.emailVerified);
+  const mysqlConnected = Boolean(dbStatus?.connected);
+  const effectiveBackend = resolveEffectiveDatabaseBackend({
+    mysqlConnected,
+    googleConnected: googleSignedIn,
+    preference: storagePreference,
+  });
+  effectiveBackendRef.current = effectiveBackend;
+  const cloudConnected = googleSignedIn && effectiveBackend === 'google_cloud' && !firestoreQuotaExceeded;
+
+  const activateQuotaFallback = useCallback(() => {
+    setFirestoreQuotaExceeded(true);
+    setSyncError(formatFirestoreQuotaNotice());
+    setCloudLoading(false);
+  }, []);
+
+  const handleCloudMutationError = useCallback(
+    (err: unknown, operationType: OperationType, path: string | null): boolean => {
+      if (isFirestoreQuotaError(err)) {
+        activateQuotaFallback();
+        return true;
+      }
+      setSyncError(extractReadableSyncError(err));
+      handleFirestoreError(err, operationType, path);
+    },
+    [activateQuotaFallback]
+  );
+
+  const retryCloudSync = useCallback(() => {
+    setFirestoreQuotaExceeded(false);
+    setSyncError(null);
+    setCloudSyncNonce((n) => n + 1);
+  }, []);
+
+  const refreshDbStatus = useCallback(async (): Promise<HostingerDbStatus | null> => {
+    const next = await fetchHostingerDbStatus();
+    if (next) {
+      setDbStatus(next);
+      if (next.version > 0) {
+        setMysqlVersion((prev) => Math.max(prev, next.version));
+      }
+      if (next.lastUpdatedAt) {
+        setMysqlLastSavedAt((prev) => prev || next.lastUpdatedAt);
+      }
+    }
+    return next;
+  }, []);
+
+  const refreshFromHostingerMySql = useCallback(async () => {
+    if (!dbToken) return;
+    setMysqlSyncing(true);
+    setSyncError(null);
+    try {
+      const loaded = await loadHostingerWorkspace(dbToken);
+      if (loaded.exists && loaded.snapshot) {
+        const serialized = JSON.stringify(loaded.snapshot);
+        lastMySqlSyncedJsonRef.current = serialized;
+        setWorkspace(loaded.snapshot);
+        setMysqlVersion(loaded.version);
+        setMysqlLastSavedAt(loaded.updatedAt);
+      }
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : 'Unable to refresh from Hostinger MySQL.');
+    } finally {
+      setMysqlSyncing(false);
+    }
+  }, [dbToken]);
+
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      const status = await refreshDbStatus();
+      if (!active) return;
+      if (status?.connected && !session && typeof window !== 'undefined') {
+        const brandingRes = await fetchHostingerBranding();
+        if (active && brandingRes?.branding) {
+          setWorkspace((prev) => ({
+            ...prev,
+            companyProfile: {
+              ...prev.companyProfile,
+              companyName: brandingRes.branding?.companyName || prev.companyProfile.companyName,
+              tagline: brandingRes.branding?.tagline || prev.companyProfile.tagline,
+              logoDataUrl: brandingRes.branding?.logoDataUrl || prev.companyProfile.logoDataUrl,
+            },
+          }));
+        }
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [refreshDbStatus]);
 
   useEffect(() => {
     try {
@@ -815,33 +1180,145 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, [session]);
 
   useEffect(() => {
-    if (!cloudConnected) {
+    if (effectiveBackend !== 'google_cloud') {
       try {
         localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(workspace));
       } catch {
         // Ignore storage quota errors
       }
     }
-  }, [workspace, cloudConnected]);
+  }, [workspace, effectiveBackend]);
+
+  // Persist workspace mutations live to Hostinger MySQL when MySQL is the active live backend
+  useEffect(() => {
+    if (effectiveBackend !== 'hostinger_mysql' || !dbToken) return;
+    const serialized = JSON.stringify(workspace);
+    if (serialized === lastMySqlSyncedJsonRef.current) return;
+
+    const timer = setTimeout(() => {
+      void (async () => {
+        if (mysqlSavingRef.current) return;
+        mysqlSavingRef.current = true;
+        setMysqlSyncing(true);
+        try {
+          const saved = await saveHostingerWorkspace({
+            dbToken,
+            snapshot: workspace,
+          });
+          lastMySqlSyncedJsonRef.current = serialized;
+          setMysqlVersion(saved.version);
+          setMysqlLastSavedAt(saved.updatedAt);
+          setSyncError(null);
+        } catch (err) {
+          setSyncError(
+            err instanceof Error ? err.message : 'Unable to save changes to Hostinger MySQL.'
+          );
+        } finally {
+          mysqlSavingRef.current = false;
+          setMysqlSyncing(false);
+        }
+      })();
+    }, 450);
+
+    return () => clearTimeout(timer);
+  }, [workspace, effectiveBackend, dbToken]);
+
+  // Background multi-device sync check & online recovery when Hostinger MySQL is live
+  useEffect(() => {
+    if (effectiveBackend !== 'hostinger_mysql' || !dbToken) return;
+    const checkRemote = async () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (mysqlSavingRef.current) return;
+      const latest = await fetchHostingerDbStatus();
+      if (latest?.connected) {
+        setDbStatus(latest);
+        if (latest.version > mysqlVersion && latest.hasWorkspaceData) {
+          await refreshFromHostingerMySql();
+        }
+      }
+    };
+    const interval = setInterval(() => {
+      void checkRemote();
+    }, 15000);
+    const onOnline = () => {
+      void checkRemote();
+    };
+    window.addEventListener('online', onOnline);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [effectiveBackend, dbToken, mysqlVersion, refreshFromHostingerMySql]);
 
   useEffect(() => {
-    testFirestoreConnection();
+    void testFirestoreConnection();
     const unsub = onAuthStateChanged(auth, (nextUser) => {
       setUser(nextUser);
       setAuthReady(true);
       if (!nextUser) {
-        setWorkspace(loadLocalWorkspace());
+        setFirestoreQuotaExceeded(false);
+        if (effectiveBackendRef.current !== 'hostinger_mysql') {
+          setWorkspace(loadLocalWorkspace());
+        }
+        return;
+      }
+      if (nextUser.emailVerified) {
+        void (async () => {
+          try {
+            const idToken = await nextUser.getIdToken();
+            const res = await authenticateHostingerGoogle(idToken);
+            if (res.ok && res.dbToken) {
+              setDbToken(res.dbToken);
+              if (res.mysqlConnected) {
+                const loaded = await loadHostingerWorkspace(res.dbToken);
+                if (loaded.exists && loaded.snapshot) {
+                  lastMySqlSyncedJsonRef.current = JSON.stringify(loaded.snapshot);
+                  setWorkspace(loaded.snapshot);
+                  setMysqlVersion(loaded.version);
+                  setMysqlLastSavedAt(loaded.updatedAt);
+                }
+              }
+            }
+          } catch {
+            // Non-blocking: Firebase client auth remains active
+          }
+        })();
       }
     });
     return () => unsub();
   }, []);
 
   useEffect(() => {
-    if (!authReady || !user || !user.emailVerified) return;
+    const isAutostart =
+      typeof window !== 'undefined' && window.location.search.includes('autostart=1');
+    if (
+      dbStatus?.connected &&
+      authReady &&
+      !user &&
+      session &&
+      !dbToken &&
+      !isAutostart
+    ) {
+      setSession(null);
+      try {
+        sessionStorage.removeItem(AUTH_SESSION_KEY);
+      } catch {
+        // Ignore storage errors
+      }
+    }
+  }, [dbStatus?.connected, authReady, user, session, dbToken]);
 
+  const userUid = user?.uid || '';
+  const userVerified = Boolean(user?.emailVerified);
+
+  useEffect(() => {
+    if (!authReady || !cloudConnected || !userUid || !userVerified) return;
+
+    let active = true;
+    let messageUnsub: (() => void) | null = null;
     setCloudLoading(true);
     setSyncError(null);
-    const uid = user.uid;
+    const uid = userUid;
 
     const mapSnap = <T extends { id: string }>(
       docs: { id: string; data: () => Record<string, unknown> }[]
@@ -856,121 +1333,184 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         } as unknown as T;
       });
 
-    const unsubs: (() => void)[] = [];
-    const loadedFlags = {
-      company_profiles: false,
-      projects: false,
-      towers: false,
-      flats: false,
-      employees: false,
-      employee_docs: false,
-      employee_backups: false,
-      deployments: false,
-      assignments: false,
-      attendance: false,
-      advances: false,
-      expenses: false,
-      settlements: false,
-      site_logs: false,
-      billing_docs: false,
-      company_documents: false,
-      team_messages: false,
-      payment_deletion_logs: false,
-      photo_reports: false,
-      photo_report_items: false,
-    };
-
-    const markLoaded = (key: keyof typeof loadedFlags) => {
-      loadedFlags[key] = true;
-      if (Object.values(loadedFlags).every(Boolean)) {
-        setCloudLoading(false);
+    const fetchBoundedCol = async <T extends { id: string }>(colName: string): Promise<T[]> => {
+      const maxDocs = COLLECTION_READ_LIMITS[colName] ?? 200;
+      try {
+        const snap = await getDocs(
+          query(collection(db, colName), where('ownerId', '==', uid), limit(maxDocs))
+        );
+        return mapSnap<T>(snap.docs);
+      } catch (err) {
+        if (isFirestoreQuotaError(err)) {
+          throw err;
+        }
+        setSyncError(extractReadableSyncError(err));
+        handleFirestoreError(err, OperationType.LIST, colName);
       }
     };
 
-    const attachCollection = <T extends { id: string }>(
-      colName: keyof typeof loadedFlags,
-      stateKey: keyof WorkspaceSnapshot
-    ) => {
-      const q = query(collection(db, colName), where('ownerId', '==', uid));
-      const unsub = onSnapshot(
-        q,
-        (snapshot) => {
-          const items = mapSnap<T>(snapshot.docs);
-          setWorkspace((prev) => ({
-            ...prev,
-            [stateKey]: items,
-          }));
-          markLoaded(colName);
-        },
-        (err) => {
-          setSyncError(err.message);
-          setCloudLoading(false);
-          handleFirestoreError(err, OperationType.GET, colName);
-        }
-      );
-      unsubs.push(unsub);
-    };
+    const hydrateCloudWorkspace = async () => {
+      try {
+        // Stage 1: Core workspace identity & hierarchy (probing quota early before heavy media reads)
+        const [profiles, projects, towers, employees] = await Promise.all([
+          fetchBoundedCol<CompanyProfile>('company_profiles'),
+          fetchBoundedCol<Project>('projects'),
+          fetchBoundedCol<Tower>('towers'),
+          fetchBoundedCol<Employee>('employees'),
+        ]);
+        if (!active) return;
 
-    const profileQ = query(collection(db, 'company_profiles'), where('ownerId', '==', uid));
-    unsubs.push(
-      onSnapshot(
-        profileQ,
-        (snapshot) => {
-          const profiles = mapSnap<CompanyProfile>(snapshot.docs);
-          if (profiles[0]) {
-            setWorkspace((prev) => ({
-              ...prev,
-              companyProfile: {
+        setWorkspace((prev) => ({
+          ...prev,
+          companyProfile: profiles[0]
+            ? {
                 ...createDefaultCompanyProfile(uid),
                 ...profiles[0],
-                requireFinishBeforeNewWork:
-                  profiles[0].requireFinishBeforeNewWork !== false,
+                requireFinishBeforeNewWork: profiles[0].requireFinishBeforeNewWork !== false,
                 tileZoneCatalog:
                   profiles[0].tileZoneCatalog && profiles[0].tileZoneCatalog.length > 0
                     ? profiles[0].tileZoneCatalog
                     : TILE_ZONES.map((z) => ({ ...z })),
-              },
-            }));
-          } else {
+              }
+            : createDefaultCompanyProfile(uid),
+          projects,
+          towers,
+          employees,
+        }));
+
+        // Stage 2: Site grid & operational records
+        const [flats, deployments, assignments, attendance] = await Promise.all([
+          fetchBoundedCol<FlatUnit>('flats'),
+          fetchBoundedCol<DeploymentRecord>('deployments'),
+          fetchBoundedCol<WorkAssignment>('assignments'),
+          fetchBoundedCol<AttendanceRecord>('attendance'),
+        ]);
+        if (!active) return;
+
+        setWorkspace((prev) => ({
+          ...prev,
+          flats,
+          deployments,
+          assignments,
+          attendance,
+        }));
+
+        // Stage 3: Payroll, advances, expenses, logs & audits
+        const [advances, expenses, settlements, dailySiteLogs, paymentDeletionLogs] =
+          await Promise.all([
+            fetchBoundedCol<AdvanceEntry>('advances'),
+            fetchBoundedCol<SiteExpense>('expenses'),
+            fetchBoundedCol<SettlementEntry>('settlements'),
+            fetchBoundedCol<DailySiteLog>('site_logs'),
+            fetchBoundedCol<PaymentDeletionAuditLog>('payment_deletion_logs'),
+          ]);
+        if (!active) return;
+
+        setWorkspace((prev) => ({
+          ...prev,
+          advances,
+          expenses,
+          settlements,
+          dailySiteLogs,
+          paymentDeletionLogs,
+        }));
+
+        // Stage 4: Larger document, media & inspection collections (bounded one-time reads, not permanent listeners)
+        const [
+          employeeDocuments,
+          removedEmployees,
+          billingDocuments,
+          companyDocuments,
+          photoReports,
+          photoReportItems,
+          machineryAllotments,
+          machineryStock,
+          supervisorMachineryIssues,
+          flatMaterialPlans,
+          qcInspections,
+        ] = await Promise.all([
+          fetchBoundedCol<EmployeeDocument>('employee_docs'),
+          fetchBoundedCol<RemovedEmployeeBackup>('employee_backups'),
+          fetchBoundedCol<BillingDocument>('billing_docs'),
+          fetchBoundedCol<CompanyDocument>('company_documents'),
+          fetchBoundedCol<PhotoInspectionReport>('photo_reports'),
+          fetchBoundedCol<PhotoReportItem>('photo_report_items'),
+          fetchBoundedCol<MachineryAllotment>('machinery_allotments'),
+          fetchBoundedCol<MachineryStockItem>('machinery_stock'),
+          fetchBoundedCol<SupervisorMachineryIssue>('supervisor_machinery_issues'),
+          fetchBoundedCol<FlatMaterialPlan>('flat_material_plans'),
+          fetchBoundedCol<QcInspectionRecord>('qc_inspections'),
+        ]);
+        if (!active) return;
+
+        setWorkspace((prev) => ({
+          ...prev,
+          employeeDocuments,
+          removedEmployees,
+          billingDocuments,
+          companyDocuments,
+          photoReports,
+          photoReportItems,
+          machineryAllotments,
+          machineryStock,
+          supervisorMachineryIssues,
+          flatMaterialPlans,
+          qcInspections,
+        }));
+
+        // Stage 5: Single bounded live listener reserved for real-time team messenger updates
+        const messagesQ = query(
+          collection(db, 'team_messages'),
+          where('ownerId', '==', uid),
+          limit(COLLECTION_READ_LIMITS.team_messages)
+        );
+        messageUnsub = onSnapshot(
+          messagesQ,
+          (snapshot) => {
+            if (!active) return;
+            const items = mapSnap<TeamMessage>(snapshot.docs);
             setWorkspace((prev) => ({
               ...prev,
-              companyProfile: createDefaultCompanyProfile(uid),
+              teamMessages: items,
             }));
+          },
+          (err) => {
+            if (!active) return;
+            if (isFirestoreQuotaError(err)) {
+              activateQuotaFallback();
+              if (messageUnsub) {
+                messageUnsub();
+                messageUnsub = null;
+              }
+              return;
+            }
+            setSyncError(extractReadableSyncError(err));
+            handleFirestoreError(err, OperationType.LIST, 'team_messages');
           }
-          markLoaded('company_profiles');
-        },
-        (err) => {
-          setSyncError(err.message);
-          setCloudLoading(false);
-          handleFirestoreError(err, OperationType.GET, 'company_profiles');
+        );
+      } catch (err) {
+        if (!active) return;
+        if (isFirestoreQuotaError(err)) {
+          activateQuotaFallback();
+          return;
         }
-      )
-    );
+        setSyncError(extractReadableSyncError(err));
+      } finally {
+        if (active) {
+          setCloudLoading(false);
+        }
+      }
+    };
 
-    attachCollection<Project>('projects', 'projects');
-    attachCollection<Tower>('towers', 'towers');
-    attachCollection<FlatUnit>('flats', 'flats');
-    attachCollection<Employee>('employees', 'employees');
-    attachCollection<EmployeeDocument>('employee_docs', 'employeeDocuments');
-    attachCollection<RemovedEmployeeBackup>('employee_backups', 'removedEmployees');
-    attachCollection<DeploymentRecord>('deployments', 'deployments');
-    attachCollection<WorkAssignment>('assignments', 'assignments');
-    attachCollection<AttendanceRecord>('attendance', 'attendance');
-    attachCollection<AdvanceEntry>('advances', 'advances');
-    attachCollection<SiteExpense>('expenses', 'expenses');
-    attachCollection<SettlementEntry>('settlements', 'settlements');
-    attachCollection<DailySiteLog>('site_logs', 'dailySiteLogs');
-    attachCollection<BillingDocument>('billing_docs', 'billingDocuments');
-    attachCollection<CompanyDocument>('company_documents', 'companyDocuments');
-    attachCollection<TeamMessage>('team_messages', 'teamMessages');
-    attachCollection<PaymentDeletionAuditLog>('payment_deletion_logs', 'paymentDeletionLogs');
-    attachCollection<PhotoInspectionReport>('photo_reports', 'photoReports');
-    attachCollection<PhotoReportItem>('photo_report_items', 'photoReportItems');
+    void hydrateCloudWorkspace();
 
     return () => {
-      unsubs.forEach((u) => u());
+      active = false;
+      if (messageUnsub) {
+        messageUnsub();
+      }
     };
-  }, [authReady, user]);
+  }, [authReady, cloudConnected, userUid, userVerified, cloudSyncNonce, activateQuotaFallback]);
 
   const loginWithCredentials = useCallback(
     (role: AuthRole, identifier: string, secret: string) => {
@@ -993,28 +1533,311 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const logoutSession = useCallback(async () => {
     setSession(null);
+    if (!googleSignedIn) {
+      setDbToken(null);
+    }
     try {
       sessionStorage.removeItem(AUTH_SESSION_KEY);
     } catch {
       // Ignore
     }
-  }, []);
+  }, [googleSignedIn]);
+
+  const loginWithWorkspaceAuth = useCallback(
+    async (role: AuthRole, identifier: string, secret: string): Promise<{ ok: boolean; error?: string }> => {
+      const status = dbStatus || (await refreshDbStatus());
+      if (status?.connected) {
+        try {
+          const res = await authenticateHostingerLogin({ role, identifier, secret });
+          if (!res.ok || !res.dbToken || !res.session) {
+            return { ok: false, error: res.error || 'Login failed.' };
+          }
+          setDbToken(res.dbToken);
+          if (res.exists && res.snapshot) {
+            lastMySqlSyncedJsonRef.current = JSON.stringify(res.snapshot);
+            setWorkspace(res.snapshot);
+            if (res.version) setMysqlVersion(res.version);
+            if (res.updatedAt) setMysqlLastSavedAt(res.updatedAt);
+          } else if (role === 'admin') {
+            const initialSnapshot =
+              workspace.projects.length > 0 ? workspace : createSeedWorkspace('hostinger-avy-infra');
+            const saved = await saveHostingerWorkspace({
+              dbToken: res.dbToken,
+              snapshot: initialSnapshot,
+              eventType: 'initial_seed',
+              summary: 'Initial Hostinger MySQL workspace setup',
+            });
+            lastMySqlSyncedJsonRef.current = JSON.stringify(initialSnapshot);
+            setWorkspace(initialSnapshot);
+            setMysqlVersion(saved.version);
+            setMysqlLastSavedAt(saved.updatedAt);
+          }
+          setSession(res.session);
+          setSyncError(null);
+          return { ok: true };
+        } catch (err) {
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : 'Unable to reach Hostinger MySQL login.',
+          };
+        }
+      }
+      return loginWithCredentials(role, identifier, secret);
+    },
+    [dbStatus, refreshDbStatus, workspace, loginWithCredentials]
+  );
 
   const signInWithGoogle = useCallback(async () => {
+    setFirestoreQuotaExceeded(false);
     setSyncError(null);
     try {
       await signInWithPopup(auth, googleProvider);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Google Sign-In failed.';
-      setSyncError(msg);
+      setSyncError(extractReadableSyncError(err));
     }
   }, []);
 
   const signOutUser = useCallback(async () => {
     await signOut(auth);
+    setFirestoreQuotaExceeded(false);
+    setSyncError(null);
+    setDbToken(null);
   }, []);
 
   const ownerUid = cloudConnected && user ? user.uid : 'local-avy-infra';
+
+  const syncHostingerToGoogleCloud = useCallback(async () => {
+    if (!user || !user.emailVerified) {
+      throw new Error('Sign in with Google first to sync with Google Cloud.');
+    }
+    setCloudLoading(true);
+    setSyncError(null);
+    const uid = user.uid;
+    const sourceWorkspace =
+      workspace.projects && workspace.projects.length > 0
+        ? workspace
+        : createSeedWorkspace(uid);
+    const payload = buildNamespacedCloudSeedPayload(uid, sourceWorkspace, {
+      adminUsername: DEFAULT_ADMIN_USERNAME,
+      adminPassword: DEFAULT_ADMIN_PASSWORD,
+      adminEditPin: DEFAULT_ADMIN_EDIT_PIN,
+      userPin: DEFAULT_USER_PIN,
+    });
+
+    const upsertCollection = async (
+      colName: string,
+      items: Array<{ id: string; data: Record<string, unknown> }>
+    ) => {
+      for (const item of items) {
+        await setDoc(
+          doc(db, colName, item.id),
+          {
+            ...item.data,
+            ...tsUpdate(),
+          },
+          { merge: true }
+        );
+      }
+    };
+
+    try {
+      const existingProfilesSnap = await getDocs(
+        query(
+          collection(db, 'company_profiles'),
+          where('ownerId', '==', uid),
+          limit(COLLECTION_READ_LIMITS.company_profiles)
+        )
+      );
+      if (!existingProfilesSnap.empty) {
+        await updateDoc(existingProfilesSnap.docs[0].ref, {
+          ...payload.companyProfile.mutable,
+          ...tsUpdate(),
+        });
+      } else {
+        await setDoc(doc(db, 'company_profiles', payload.companyProfile.docId), {
+          ownerId: uid,
+          ...payload.companyProfile.mutable,
+          ...tsCreate(),
+        });
+      }
+
+      await upsertCollection('projects', payload.projects);
+      await upsertCollection('employees', payload.employees);
+      await upsertCollection('towers', payload.towers);
+      await upsertCollection('flats', payload.flats);
+      await upsertCollection('employee_docs', payload.employeeDocuments);
+      await upsertCollection('employee_backups', payload.removedEmployees);
+      await upsertCollection('deployments', payload.deployments);
+      await upsertCollection('assignments', payload.assignments);
+      await upsertCollection('attendance', payload.attendance);
+      await upsertCollection('advances', payload.advances);
+      await upsertCollection('expenses', payload.expenses);
+      await upsertCollection('settlements', payload.settlements);
+      await upsertCollection('site_logs', payload.dailySiteLogs);
+      await upsertCollection('billing_docs', payload.billingDocuments);
+      await upsertCollection('company_documents', payload.companyDocuments);
+      await upsertCollection('team_messages', payload.teamMessages);
+      await upsertCollection('payment_deletion_logs', payload.paymentDeletionLogs);
+      await upsertCollection('photo_reports', payload.photoReports);
+      await upsertCollection('photo_report_items', payload.photoReportItems);
+      await upsertCollection('machinery_allotments', payload.machineryAllotments);
+      await upsertCollection('machinery_stock', payload.machineryStock);
+      await upsertCollection('supervisor_machinery_issues', payload.supervisorMachineryIssues);
+      await upsertCollection('flat_material_plans', payload.flatMaterialPlans);
+      await upsertCollection('qc_inspections', payload.qcInspections);
+    } catch (err) {
+      if (isFirestoreQuotaError(err)) {
+        activateQuotaFallback();
+        throw new Error(formatFirestoreQuotaNotice());
+      }
+      setSyncError(extractReadableSyncError(err));
+      throw err;
+    } finally {
+      setCloudLoading(false);
+    }
+  }, [user, workspace, activateQuotaFallback]);
+
+  const importGoogleCloudToHostingerMySql = useCallback(async () => {
+    if (!user || !user.emailVerified) {
+      throw new Error('Sign in with Google first to import from Google Cloud.');
+    }
+    setCloudLoading(true);
+    setSyncError(null);
+    const uid = user.uid;
+    const fetchCol = async <T extends { id: string }>(colName: string): Promise<T[]> => {
+      const maxDocs = COLLECTION_READ_LIMITS[colName] ?? 200;
+      const snap = await getDocs(
+        query(collection(db, colName), where('ownerId', '==', uid), limit(maxDocs))
+      );
+      return snap.docs.map((d) => {
+        const raw = d.data();
+        return {
+          ...raw,
+          id: d.id,
+          createdAt: toIsoString(raw.createdAt),
+          updatedAt: toIsoString(raw.updatedAt),
+        } as unknown as T;
+      });
+    };
+
+    try {
+      const profiles = await fetchCol<CompanyProfile>('company_profiles');
+      const [
+        projects,
+        towers,
+        flats,
+        employees,
+        employeeDocuments,
+        removedEmployees,
+        deployments,
+        assignments,
+        attendance,
+        advances,
+        expenses,
+        settlements,
+        dailySiteLogs,
+        billingDocuments,
+        companyDocuments,
+        teamMessages,
+        paymentDeletionLogs,
+        photoReports,
+        photoReportItems,
+        machineryAllotments,
+        machineryStock,
+        supervisorMachineryIssues,
+        flatMaterialPlans,
+        qcInspections,
+      ] = await Promise.all([
+        fetchCol<Project>('projects'),
+        fetchCol<Tower>('towers'),
+        fetchCol<FlatUnit>('flats'),
+        fetchCol<Employee>('employees'),
+        fetchCol<EmployeeDocument>('employee_docs'),
+        fetchCol<RemovedEmployeeBackup>('employee_backups'),
+        fetchCol<DeploymentRecord>('deployments'),
+        fetchCol<WorkAssignment>('assignments'),
+        fetchCol<AttendanceRecord>('attendance'),
+        fetchCol<AdvanceEntry>('advances'),
+        fetchCol<SiteExpense>('expenses'),
+        fetchCol<SettlementEntry>('settlements'),
+        fetchCol<DailySiteLog>('site_logs'),
+        fetchCol<BillingDocument>('billing_docs'),
+        fetchCol<CompanyDocument>('company_documents'),
+        fetchCol<TeamMessage>('team_messages'),
+        fetchCol<PaymentDeletionAuditLog>('payment_deletion_logs'),
+        fetchCol<PhotoInspectionReport>('photo_reports'),
+        fetchCol<PhotoReportItem>('photo_report_items'),
+        fetchCol<MachineryAllotment>('machinery_allotments'),
+        fetchCol<MachineryStockItem>('machinery_stock'),
+        fetchCol<SupervisorMachineryIssue>('supervisor_machinery_issues'),
+        fetchCol<FlatMaterialPlan>('flat_material_plans'),
+        fetchCol<QcInspectionRecord>('qc_inspections'),
+      ]);
+
+      const nextSnapshot: WorkspaceSnapshot = {
+        companyProfile: profiles[0]
+          ? {
+              ...createDefaultCompanyProfile(uid),
+              ...profiles[0],
+              requireFinishBeforeNewWork: profiles[0].requireFinishBeforeNewWork !== false,
+              tileZoneCatalog:
+                profiles[0].tileZoneCatalog && profiles[0].tileZoneCatalog.length > 0
+                  ? profiles[0].tileZoneCatalog
+                  : TILE_ZONES.map((z) => ({ ...z })),
+              customToolCatalog: Array.isArray(profiles[0].customToolCatalog)
+                ? profiles[0].customToolCatalog
+                : DEFAULT_CUSTOM_TOOLS,
+            }
+          : workspace.companyProfile,
+        projects,
+        towers,
+        flats,
+        employees,
+        employeeDocuments,
+        removedEmployees,
+        deployments,
+        assignments,
+        attendance,
+        advances,
+        expenses,
+        settlements,
+        dailySiteLogs,
+        billingDocuments,
+        companyDocuments,
+        teamMessages,
+        paymentDeletionLogs,
+        photoReports,
+        photoReportItems,
+        machineryAllotments,
+        machineryStock,
+        supervisorMachineryIssues,
+        flatMaterialPlans,
+        qcInspections,
+      };
+
+      setWorkspace(nextSnapshot);
+      if (effectiveBackend === 'hostinger_mysql' && dbToken) {
+        const saved = await saveHostingerWorkspace({
+          dbToken,
+          snapshot: nextSnapshot,
+          eventType: 'google_import',
+          summary: `Imported ${projects.length} projects & ${employees.length} crew from Google Cloud`,
+        });
+        lastMySqlSyncedJsonRef.current = JSON.stringify(nextSnapshot);
+        setMysqlVersion(saved.version);
+        setMysqlLastSavedAt(saved.updatedAt);
+      }
+    } catch (err) {
+      if (isFirestoreQuotaError(err)) {
+        activateQuotaFallback();
+        throw new Error(formatFirestoreQuotaNotice());
+      }
+      setSyncError(extractReadableSyncError(err));
+      throw err;
+    } finally {
+      setCloudLoading(false);
+    }
+  }, [user, workspace.companyProfile, effectiveBackend, dbToken, activateQuotaFallback]);
 
   const seedCloudFromLocal = useCallback(async () => {
     if (!user || !user.emailVerified) return;
@@ -1035,8 +1858,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     });
 
     const fetchExistingOwnerIds = async (colName: string): Promise<Set<string>> => {
+      const maxDocs = COLLECTION_READ_LIMITS[colName] ?? 400;
       const snap = await getDocs(
-        query(collection(db, colName), where('ownerId', '==', uid))
+        query(collection(db, colName), where('ownerId', '==', uid), limit(maxDocs))
       );
       return new Set(snap.docs.map((d) => d.id));
     };
@@ -1058,7 +1882,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
     try {
       const existingProfilesSnap = await getDocs(
-        query(collection(db, 'company_profiles'), where('ownerId', '==', uid))
+        query(
+          collection(db, 'company_profiles'),
+          where('ownerId', '==', uid),
+          limit(COLLECTION_READ_LIMITS.company_profiles)
+        )
       );
       if (!existingProfilesSnap.empty) {
         await updateDoc(existingProfilesSnap.docs[0].ref, {
@@ -1096,13 +1924,23 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       await seedCollection('payment_deletion_logs', payload.paymentDeletionLogs);
       await seedCollection('photo_reports', payload.photoReports);
       await seedCollection('photo_report_items', payload.photoReportItems);
+      await seedCollection('machinery_allotments', payload.machineryAllotments);
+      await seedCollection('machinery_stock', payload.machineryStock);
+      await seedCollection('supervisor_machinery_issues', payload.supervisorMachineryIssues);
+      await seedCollection('flat_material_plans', payload.flatMaterialPlans);
+      await seedCollection('qc_inspections', payload.qcInspections);
+      setCloudSyncNonce((n) => n + 1);
     } catch (err) {
-      setSyncError(err instanceof Error ? err.message : 'Cloud sync failed');
+      if (isFirestoreQuotaError(err)) {
+        activateQuotaFallback();
+        return;
+      }
+      setSyncError(extractReadableSyncError(err));
       handleFirestoreError(err, OperationType.WRITE, 'seedCloudFromLocal');
     } finally {
       setCloudLoading(false);
     }
-  }, [user]);
+  }, [user, activateQuotaFallback]);
 
   const upsertCloudQrPass = useCallback(
     async (
@@ -1125,12 +1963,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         attendance: overrides?.attendance || workspace.attendance,
       });
       try {
-        const existingSnap = await getDocs(
-          query(collection(db, 'qr_passes'), where('ownerId', '==', ownerUid))
-        );
-        const existingDoc = existingSnap.docs.find((d) => d.id === token);
-        if (existingDoc) {
-          await updateDoc(existingDoc.ref, {
+        const passRef = doc(db, 'qr_passes', token);
+        const existingSnap = await getDoc(passRef);
+        if (existingSnap.exists()) {
+          await updateDoc(passRef, {
             empCode: passData.empCode,
             fullName: passData.fullName,
             role: passData.role,
@@ -1148,7 +1984,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ...tsUpdate(),
           });
         } else {
-          await setDoc(doc(db, 'qr_passes', token), {
+          await setDoc(passRef, {
             ownerId: ownerUid,
             ...passData,
             ...tsCreate(),
@@ -1188,15 +2024,14 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           } catch {
             // Keep token for local URL generation even if offline
           }
-        } else {
-          const nowIso = new Date().toISOString();
-          setWorkspace((prev) => ({
-            ...prev,
-            employees: prev.employees.map((item) =>
-              item.id === emp.id ? { ...item, qrToken: token, updatedAt: nowIso } : item
-            ),
-          }));
         }
+        const nowIso = new Date().toISOString();
+        setWorkspace((prev) => ({
+          ...prev,
+          employees: prev.employees.map((item) =>
+            item.id === emp.id ? { ...item, qrToken: token, updatedAt: nowIso } : item
+          ),
+        }));
       }
 
       const nextEmp: Employee = { ...emp, qrToken: token };
@@ -1262,6 +2097,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         adminUsername: clampString(nextProfile.adminUsername || DEFAULT_ADMIN_USERNAME, 60),
         adminPassword: clampString(nextProfile.adminPassword || DEFAULT_ADMIN_PASSWORD, 80),
         adminEditPin: clampString(nextProfile.adminEditPin || DEFAULT_ADMIN_EDIT_PIN, 24),
+        ...(nextProfile.qcUsername?.trim()
+          ? { qcUsername: clampString(nextProfile.qcUsername.trim(), 60) }
+          : {}),
+        ...(nextProfile.qcPassword?.trim()
+          ? { qcPassword: clampString(nextProfile.qcPassword.trim(), 80) }
+          : {}),
         supervisorCanEditAttendance: Boolean(nextProfile.supervisorCanEditAttendance),
         customAdvanceCategories: Array.isArray(nextProfile.customAdvanceCategories)
           ? nextProfile.customAdvanceCategories
@@ -1298,6 +2139,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ? Math.max(0, Math.min(1, nextProfile.quotationLetterheadOpacity))
             : 0.14,
         tileZoneCatalog: stripUndefinedDeep(guaranteedCatalog).slice(0, 40),
+        customToolCatalog: Array.isArray(nextProfile.customToolCatalog)
+          ? nextProfile.customToolCatalog
+              .map((t) => clampString(t, 80))
+              .filter(Boolean)
+              .slice(0, 40)
+          : DEFAULT_CUSTOM_TOOLS,
       });
 
       const resolvedProfile: CompanyProfile = {
@@ -1315,7 +2162,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         const docRef = doc(db, 'company_profiles', docId);
         try {
           const existingSnap = await getDocs(
-            query(collection(db, 'company_profiles'), where('ownerId', '==', ownerUid))
+            query(
+              collection(db, 'company_profiles'),
+              where('ownerId', '==', ownerUid),
+              limit(COLLECTION_READ_LIMITS.company_profiles)
+            )
           );
           if (!existingSnap.empty) {
             const targetDoc = existingSnap.docs[0];
@@ -1339,7 +2190,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             }));
           }
         } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, `company_profiles/${docId}`);
+          handleCloudMutationError(err, OperationType.WRITE, `company_profiles/${docId}`);
+          setWorkspace((prev) => ({
+            ...prev,
+            companyProfile: resolvedProfile,
+          }));
         }
       } else {
         setWorkspace((prev) => ({
@@ -1348,7 +2203,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         }));
       }
     },
-    [cloudConnected, ownerUid]
+    [cloudConnected, ownerUid, handleCloudMutationError]
   );
 
   const updateCompanyProfile = useCallback(
@@ -1426,18 +2281,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ...tsUpdate(),
           });
         } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `flats/${flat.id}`);
+          handleCloudMutationError(err, OperationType.UPDATE, `flats/${flat.id}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          flats: prev.flats.map((f) =>
-            f.id === flat.id ? { ...f, zones: updatedZones, updatedAt: nowIso } : f
-          ),
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        flats: prev.flats.map((f) =>
+          f.id === flat.id ? { ...f, zones: updatedZones, updatedAt: nowIso } : f
+        ),
+      }));
     },
-    [cloudConnected, workspace.flats]
+    [cloudConnected, workspace.flats, handleCloudMutationError]
   );
 
   const addCustomZonesToWholeFloor = useCallback(
@@ -1484,21 +2338,20 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             await batch.commit();
           }
         } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `flats/floor_${input.floorNumber}`);
+          handleCloudMutationError(err, OperationType.UPDATE, `flats/floor_${input.floorNumber}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          flats: res.updatedFlats,
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        flats: res.updatedFlats,
+      }));
 
       return {
         updatedCount: res.modifiedCount,
         skippedAtLimitCount: res.skippedAtLimitCount,
       };
     },
-    [cloudConnected, workspace.flats, session]
+    [cloudConnected, workspace.flats, session, handleCloudMutationError]
   );
 
   const addCustomZoneToWholeFloor = useCallback(
@@ -1612,14 +2465,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             await batch.commit();
           }
         } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `flats/common_${input.towerId}`);
+          handleCloudMutationError(err, OperationType.UPDATE, `flats/common_${input.towerId}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          flats: res.nextFlats,
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        flats: res.nextFlats,
+      }));
 
       return {
         createdUnitsCount: res.createdUnits.length,
@@ -1630,7 +2482,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         firstCommonUnitId: res.createdUnits[0]?.id || res.updatedUnits[0]?.id,
       };
     },
-    [cloudConnected, ownerUid, session, workspace.flats]
+    [cloudConnected, ownerUid, session, workspace.flats, handleCloudMutationError]
   );
 
   const renameFlatZone = useCallback(
@@ -1663,18 +2515,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ...tsUpdate(),
           });
         } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `flats/${flat.id}`);
+          handleCloudMutationError(err, OperationType.UPDATE, `flats/${flat.id}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          flats: prev.flats.map((f) =>
-            f.id === flat.id ? { ...f, zones: updatedZones, updatedAt: nowIso } : f
-          ),
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        flats: prev.flats.map((f) =>
+          f.id === flat.id ? { ...f, zones: updatedZones, updatedAt: nowIso } : f
+        ),
+      }));
     },
-    [cloudConnected, workspace.flats]
+    [cloudConnected, workspace.flats, handleCloudMutationError]
   );
 
   const removeFlatZone = useCallback(
@@ -1693,18 +2544,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ...tsUpdate(),
           });
         } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `flats/${flat.id}`);
+          handleCloudMutationError(err, OperationType.UPDATE, `flats/${flat.id}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          flats: prev.flats.map((f) =>
-            f.id === flat.id ? { ...f, zones: updatedZones, updatedAt: nowIso } : f
-          ),
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        flats: prev.flats.map((f) =>
+          f.id === flat.id ? { ...f, zones: updatedZones, updatedAt: nowIso } : f
+        ),
+      }));
     },
-    [cloudConnected, workspace.flats]
+    [cloudConnected, workspace.flats, handleCloudMutationError]
   );
 
   // --- Projects / Towers / Flats ---
@@ -1763,14 +2613,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ...tsCreate(),
           });
         } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, `projects/${id}`);
+          handleCloudMutationError(err, OperationType.CREATE, `projects/${id}`);
         }
-      } else {
-        setWorkspace((prev) => ({ ...prev, projects: [project, ...prev.projects] }));
       }
+      setWorkspace((prev) => ({ ...prev, projects: [project, ...prev.projects] }));
       return project;
     },
-    [ownerUid, cloudConnected, session]
+    [ownerUid, cloudConnected, session, handleCloudMutationError]
   );
 
   const updateProject = useCallback(
@@ -1813,16 +2662,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ...tsUpdate(),
           });
         } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `projects/${projectId}`);
+          handleCloudMutationError(err, OperationType.UPDATE, `projects/${projectId}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          projects: prev.projects.map((p) => (p.id === projectId ? merged : p)),
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        projects: prev.projects.map((p) => (p.id === projectId ? merged : p)),
+      }));
     },
-    [cloudConnected, workspace.projects]
+    [cloudConnected, workspace.projects, session, handleCloudMutationError]
   );
 
   const addTowerWithUnits = useCallback(
@@ -2023,18 +2871,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             await batch.commit();
           }
         } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, `towers/${towerId}`);
+          handleCloudMutationError(err, OperationType.CREATE, `towers/${towerId}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          towers: [...prev.towers, tower],
-          flats: [...prev.flats, ...newFlats],
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        towers: [...prev.towers, tower],
+        flats: [...prev.flats, ...newFlats],
+      }));
       return tower;
     },
-    [ownerUid, cloudConnected, workspace.companyProfile, session]
+    [ownerUid, cloudConnected, workspace.companyProfile, session, handleCloudMutationError]
   );
 
   const updateTower = useCallback(
@@ -2083,16 +2930,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ...tsUpdate(),
           });
         } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `towers/${towerId}`);
+          handleCloudMutationError(err, OperationType.UPDATE, `towers/${towerId}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          towers: prev.towers.map((t) => (t.id === towerId ? merged : t)),
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        towers: prev.towers.map((t) => (t.id === towerId ? merged : t)),
+      }));
     },
-    [cloudConnected, workspace.towers]
+    [cloudConnected, workspace.towers, session, handleCloudMutationError]
   );
 
   const addCustomFloorUnits = useCallback(
@@ -2250,18 +3096,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             await batch.commit();
           }
         } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, 'flats');
+          handleCloudMutationError(err, OperationType.CREATE, 'flats');
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          flats: [...prev.flats, ...created],
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        flats: [...prev.flats, ...created],
+      }));
 
       return created;
     },
-    [ownerUid, cloudConnected, workspace.flats, workspace.companyProfile, session]
+    [ownerUid, cloudConnected, workspace.flats, workspace.companyProfile, session, handleCloudMutationError]
   );
 
   const removeTower = useCallback(
@@ -2281,17 +3126,16 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           }
           await deleteDoc(doc(db, 'towers', towerId));
         } catch (err) {
-          handleFirestoreError(err, OperationType.DELETE, `towers/${towerId}`);
+          handleCloudMutationError(err, OperationType.DELETE, `towers/${towerId}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          towers: prev.towers.filter((t) => t.id !== towerId),
-          flats: prev.flats.filter((f) => f.towerId !== towerId),
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        towers: prev.towers.filter((t) => t.id !== towerId),
+        flats: prev.flats.filter((f) => f.towerId !== towerId),
+      }));
     },
-    [cloudConnected, workspace.flats, session]
+    [cloudConnected, workspace.flats, session, handleCloudMutationError]
   );
 
   const removeFlat = useCallback(
@@ -2303,16 +3147,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         try {
           await deleteDoc(doc(db, 'flats', flatId));
         } catch (err) {
-          handleFirestoreError(err, OperationType.DELETE, `flats/${flatId}`);
+          handleCloudMutationError(err, OperationType.DELETE, `flats/${flatId}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          flats: prev.flats.filter((f) => f.id !== flatId),
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        flats: prev.flats.filter((f) => f.id !== flatId),
+      }));
     },
-    [cloudConnected, session]
+    [cloudConnected, session, handleCloudMutationError]
   );
 
   const assignWorkToFlat = useCallback(
@@ -2326,8 +3169,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       notes?: string;
       allowIncompleteOverride?: boolean;
     }): Promise<WorkAssignment> => {
-      if (session?.role === 'employee') {
-        throw new Error('Employee login is read-only.');
+      if (session?.role === 'employee' || session?.role === 'qc') {
+        throw new Error('This login role cannot assign flat work.');
       }
       const flat = workspace.flats.find((f) => f.id === input.flatId);
       const employee = workspace.employees.find((e) => e.id === input.employeeId);
@@ -2472,29 +3315,28 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             );
           }
         } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, `assignments/${id}`);
+          handleCloudMutationError(err, OperationType.WRITE, `assignments/${id}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          assignments: [assignment, ...prev.assignments],
-          flats: prev.flats.map((f) =>
-            f.id === flat.id ? { ...f, zones: updatedZones, updatedAt: nowIso } : f
-          ),
-          employees: prev.employees.map((emp) =>
-            emp.id === employee.id
-              ? {
-                  ...emp,
-                  currentProjectId: project.id,
-                  currentProjectName: project.name,
-                  currentTowerId: tower.id,
-                  currentTowerName: tower.name,
-                  updatedAt: nowIso,
-                }
-              : emp
-          ),
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        assignments: [assignment, ...prev.assignments],
+        flats: prev.flats.map((f) =>
+          f.id === flat.id ? { ...f, zones: updatedZones, updatedAt: nowIso } : f
+        ),
+        employees: prev.employees.map((emp) =>
+          emp.id === employee.id
+            ? {
+                ...emp,
+                currentProjectId: project.id,
+                currentProjectName: project.name,
+                currentTowerId: tower.id,
+                currentTowerName: tower.name,
+                updatedAt: nowIso,
+              }
+            : emp
+        ),
+      }));
 
       return assignment;
     },
@@ -2509,6 +3351,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       workspace.companyProfile,
       session,
       upsertCloudQrPass,
+      handleCloudMutationError,
     ]
   );
 
@@ -2559,26 +3402,33 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             });
           }
         } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `assignments/${assignmentId}`);
+          handleCloudMutationError(err, OperationType.UPDATE, `assignments/${assignmentId}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          assignments: prev.assignments.map((a) =>
-            a.id === assignmentId
-              ? { ...a, status: 'completed', completedDate: doneDate, updatedAt: nowIso }
-              : a
-          ),
-          flats:
-            flat && updatedZones
-              ? prev.flats.map((f) =>
-                  f.id === flat.id ? { ...f, zones: updatedZones, updatedAt: nowIso } : f
-                )
-              : prev.flats,
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        assignments: prev.assignments.map((a) =>
+          a.id === assignmentId
+            ? { ...a, status: 'completed', completedDate: doneDate, updatedAt: nowIso }
+            : a
+        ),
+        flats:
+          flat && updatedZones
+            ? prev.flats.map((f) =>
+                f.id === flat.id ? { ...f, zones: updatedZones, updatedAt: nowIso } : f
+              )
+            : prev.flats,
+      }));
     },
-    [cloudConnected, workspace.assignments, workspace.flats, workspace.employees, upsertCloudQrPass]
+    [
+      cloudConnected,
+      workspace.assignments,
+      workspace.flats,
+      workspace.employees,
+      upsertCloudQrPass,
+      session,
+      handleCloudMutationError,
+    ]
   );
 
   const updateFlatZone = useCallback(
@@ -2839,45 +3689,44 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             }
           }
         } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `flats/${flat.id}`);
+          handleCloudMutationError(err, OperationType.UPDATE, `flats/${flat.id}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          flats: prev.flats.map((f) =>
-            f.id === flat.id ? { ...f, zones: updatedZones, updatedAt: nowIso } : f
-          ),
-          assignments: matchingOpenAsgn
-            ? prev.assignments.map((a) =>
-                a.id === matchingOpenAsgn.id
+      }
+      setWorkspace((prev) => ({
+        ...prev,
+        flats: prev.flats.map((f) =>
+          f.id === flat.id ? { ...f, zones: updatedZones, updatedAt: nowIso } : f
+        ),
+        assignments: matchingOpenAsgn
+          ? prev.assignments.map((a) =>
+              a.id === matchingOpenAsgn.id
+                ? {
+                    ...a,
+                    status: resolvedDoneStatus,
+                    completedDate: today,
+                    updatedAt: nowIso,
+                  }
+                : a
+            )
+          : historyAssignment
+            ? [historyAssignment, ...prev.assignments]
+            : prev.assignments,
+        employees:
+          employee && project && tower
+            ? prev.employees.map((emp) =>
+                emp.id === employee.id
                   ? {
-                      ...a,
-                      status: resolvedDoneStatus,
-                      completedDate: today,
+                      ...emp,
+                      currentProjectId: project.id,
+                      currentProjectName: project.name,
+                      currentTowerId: tower.id,
+                      currentTowerName: tower.name,
                       updatedAt: nowIso,
                     }
-                  : a
+                  : emp
               )
-            : historyAssignment
-              ? [historyAssignment, ...prev.assignments]
-              : prev.assignments,
-          employees:
-            employee && project && tower
-              ? prev.employees.map((emp) =>
-                  emp.id === employee.id
-                    ? {
-                        ...emp,
-                        currentProjectId: project.id,
-                        currentProjectName: project.name,
-                        currentTowerId: tower.id,
-                        currentTowerName: tower.name,
-                        updatedAt: nowIso,
-                      }
-                    : emp
-                )
-              : prev.employees,
-        }));
-      }
+            : prev.employees,
+      }));
     },
     [
       ownerUid,
@@ -2890,6 +3739,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       workspace.companyProfile,
       session,
       upsertCloudQrPass,
+      handleCloudMutationError,
     ]
   );
 
@@ -2933,18 +3783,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ...tsUpdate(),
           });
         } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `flats/${flat.id}`);
+          handleCloudMutationError(err, OperationType.UPDATE, `flats/${flat.id}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          flats: prev.flats.map((f) =>
-            f.id === flat.id ? { ...f, zones: updatedZones, updatedAt: nowIso } : f
-          ),
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        flats: prev.flats.map((f) =>
+          f.id === flat.id ? { ...f, zones: updatedZones, updatedAt: nowIso } : f
+        ),
+      }));
     },
-    [cloudConnected, session, workspace.flats]
+    [cloudConnected, session, workspace.flats, handleCloudMutationError]
   );
 
   // --- Employees, Documents & Site Deployments ---
@@ -3050,18 +3899,26 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             await upsertCloudQrPass(employee, employee.qrToken);
           }
         } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, `employees/${id}`);
+          handleCloudMutationError(err, OperationType.CREATE, `employees/${id}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          employees: [...prev.employees, employee],
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        employees: [...prev.employees, employee],
+      }));
 
       return employee;
     },
-    [ownerUid, cloudConnected, workspace.employees, workspace.projects, workspace.towers, session, upsertCloudQrPass]
+    [
+      ownerUid,
+      cloudConnected,
+      workspace.employees,
+      workspace.projects,
+      workspace.towers,
+      session,
+      upsertCloudQrPass,
+      handleCloudMutationError,
+    ]
   );
 
   const updateEmployee = useCallback(
@@ -3140,16 +3997,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             await upsertCloudQrPass(updated, updated.qrToken);
           }
         } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `employees/${employeeId}`);
+          handleCloudMutationError(err, OperationType.UPDATE, `employees/${employeeId}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          employees: prev.employees.map((e) => (e.id === employeeId ? updated : e)),
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        employees: prev.employees.map((e) => (e.id === employeeId ? updated : e)),
+      }));
     },
-    [cloudConnected, workspace.employees, session, upsertCloudQrPass]
+    [cloudConnected, workspace.employees, session, upsertCloudQrPass, handleCloudMutationError]
   );
 
   const removeEmployeeWithBackup = useCallback(
@@ -3178,6 +4034,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         assignments: workspace.assignments,
       });
 
+      let returnedBackup: RemovedEmployeeBackup = rawBackup;
       if (cloudConnected) {
         const { cloudDocuments, archivedDocIds } = trimEmployeeBackupDocumentsForCloud(
           rawBackup.documents
@@ -3189,6 +4046,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         const safeJoiningDate = clampString(cloudBackup.joiningDate, 24);
         const safeRemovedAt = clampString(cloudBackup.removedAt, 40);
         const safeEmployeeId = sanitizeId(cloudBackup.employeeId);
+        let quotaFallback = false;
         try {
           await setDoc(doc(db, 'employee_backups', cloudBackup.id), {
             ownerId: ownerUid,
@@ -3207,40 +4065,51 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ...tsCreate(),
           });
         } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, `employee_backups/${cloudBackup.id}`);
+          quotaFallback = handleCloudMutationError(
+            err,
+            OperationType.CREATE,
+            `employee_backups/${cloudBackup.id}`
+          );
         }
 
-        try {
-          await deleteDoc(doc(db, 'employees', emp.id));
-        } catch (err) {
-          handleFirestoreError(err, OperationType.DELETE, `employees/${emp.id}`);
-        }
-
-        if (emp.qrToken && emp.qrToken.length >= 16) {
+        if (!quotaFallback) {
           try {
-            await deleteDoc(doc(db, 'qr_passes', emp.qrToken));
-          } catch {
-            // Non-blocking if QR pass doc was never created
+            await deleteDoc(doc(db, 'employees', emp.id));
+          } catch (err) {
+            quotaFallback = handleCloudMutationError(
+              err,
+              OperationType.DELETE,
+              `employees/${emp.id}`
+            );
           }
         }
 
-        for (const docId of archivedDocIds) {
-          try {
-            await deleteDoc(doc(db, 'employee_docs', docId));
-          } catch {
-            // Non-blocking cleanup for archived docs
+        if (!quotaFallback) {
+          if (emp.qrToken && emp.qrToken.length >= 16) {
+            try {
+              await deleteDoc(doc(db, 'qr_passes', emp.qrToken));
+            } catch {
+              // Non-blocking if QR pass doc was never created
+            }
           }
+
+          for (const docId of archivedDocIds) {
+            try {
+              await deleteDoc(doc(db, 'employee_docs', docId));
+            } catch {
+              // Non-blocking cleanup for archived docs
+            }
+          }
+          returnedBackup = cloudBackup;
         }
-        return cloudBackup;
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          removedEmployees: [rawBackup, ...(prev.removedEmployees || [])],
-          employees: prev.employees.filter((e) => e.id !== emp.id),
-          employeeDocuments: prev.employeeDocuments.filter((d) => d.employeeId !== emp.id),
-        }));
-        return rawBackup;
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        removedEmployees: [returnedBackup, ...(prev.removedEmployees || [])],
+        employees: prev.employees.filter((e) => e.id !== emp.id),
+        employeeDocuments: prev.employeeDocuments.filter((d) => d.employeeId !== emp.id),
+      }));
+      return returnedBackup;
     },
     [
       session,
@@ -3253,6 +4122,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       workspace.assignments,
       ownerUid,
       cloudConnected,
+      handleCloudMutationError,
     ]
   );
 
@@ -3286,6 +4156,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         const safeEmpCode = clampString(sanitizeId(employee.empCode), 32);
         const safePhone = clampString(employee.phone, 24);
         const safeJoining = clampString(employee.joiningDate, 24);
+        let quotaFallback = false;
         try {
           await setDoc(doc(db, 'employees', employee.id), {
             ownerId: ownerUid,
@@ -3341,26 +4212,29 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             });
           }
         } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, `employees/${employee.id}`);
+          quotaFallback = handleCloudMutationError(
+            err,
+            OperationType.CREATE,
+            `employees/${employee.id}`
+          );
         }
 
-        if (isStoredBackup) {
+        if (isStoredBackup && !quotaFallback) {
           try {
             await deleteDoc(doc(db, 'employee_backups', backup.id));
           } catch (err) {
-            handleFirestoreError(err, OperationType.DELETE, `employee_backups/${backup.id}`);
+            handleCloudMutationError(err, OperationType.DELETE, `employee_backups/${backup.id}`);
           }
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          employees: [...prev.employees, employee],
-          employeeDocuments: [...documentsToRestore, ...prev.employeeDocuments],
-          removedEmployees: isStoredBackup
-            ? (prev.removedEmployees || []).filter((b) => b.id !== backup.id)
-            : prev.removedEmployees || [],
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        employees: [...prev.employees, employee],
+        employeeDocuments: [...documentsToRestore, ...prev.employeeDocuments],
+        removedEmployees: isStoredBackup
+          ? (prev.removedEmployees || []).filter((b) => b.id !== backup.id)
+          : prev.removedEmployees || [],
+      }));
 
       return { employee, codeReassigned };
     },
@@ -3374,6 +4248,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       ownerUid,
       cloudConnected,
       upsertCloudQrPass,
+      handleCloudMutationError,
     ]
   );
 
@@ -3386,16 +4261,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         try {
           await deleteDoc(doc(db, 'employee_backups', backupId));
         } catch (err) {
-          handleFirestoreError(err, OperationType.DELETE, `employee_backups/${backupId}`);
+          handleCloudMutationError(err, OperationType.DELETE, `employee_backups/${backupId}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          removedEmployees: (prev.removedEmployees || []).filter((b) => b.id !== backupId),
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        removedEmployees: (prev.removedEmployees || []).filter((b) => b.id !== backupId),
+      }));
     },
-    [cloudConnected, session]
+    [cloudConnected, session, handleCloudMutationError]
   );
 
   const addEmployeeDocument = useCallback(
@@ -3438,17 +4312,16 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ...tsCreate(),
           });
         } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, `employee_docs/${id}`);
+          handleCloudMutationError(err, OperationType.CREATE, `employee_docs/${id}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          employeeDocuments: [docRecord, ...prev.employeeDocuments],
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        employeeDocuments: [docRecord, ...prev.employeeDocuments],
+      }));
       return docRecord;
     },
-    [ownerUid, cloudConnected]
+    [ownerUid, cloudConnected, handleCloudMutationError]
   );
 
   const deleteEmployeeDocument = useCallback(
@@ -3457,16 +4330,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         try {
           await deleteDoc(doc(db, 'employee_docs', docId));
         } catch (err) {
-          handleFirestoreError(err, OperationType.DELETE, `employee_docs/${docId}`);
+          handleCloudMutationError(err, OperationType.DELETE, `employee_docs/${docId}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          employeeDocuments: prev.employeeDocuments.filter((d) => d.id !== docId),
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        employeeDocuments: prev.employeeDocuments.filter((d) => d.id !== docId),
+      }));
     },
-    [cloudConnected]
+    [cloudConnected, handleCloudMutationError]
   );
 
   const deployEmployeeToSite = useCallback(
@@ -3547,26 +4419,25 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             );
           }
         } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, `deployments/${id}`);
+          handleCloudMutationError(err, OperationType.WRITE, `deployments/${id}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          deployments: [rec, ...prev.deployments],
-          employees: prev.employees.map((e) =>
-            e.id === emp.id
-              ? {
-                  ...e,
-                  currentProjectId: proj.id,
-                  currentProjectName: proj.name,
-                  currentTowerId: twr.id,
-                  currentTowerName: twr.name,
-                  updatedAt: nowIso,
-                }
-              : e
-          ),
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        deployments: [rec, ...prev.deployments],
+        employees: prev.employees.map((e) =>
+          e.id === emp.id
+            ? {
+                ...e,
+                currentProjectId: proj.id,
+                currentProjectName: proj.name,
+                currentTowerId: twr.id,
+                currentTowerName: twr.name,
+                updatedAt: nowIso,
+              }
+            : e
+        ),
+      }));
       return rec;
     },
     [
@@ -3577,6 +4448,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       workspace.towers,
       workspace.deployments,
       upsertCloudQrPass,
+      session,
+      handleCloudMutationError,
     ]
   );
 
@@ -3762,19 +4635,18 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             await upsertCloudQrPass(employee, employee.qrToken, { attendance: nextAttendance });
           }
         } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, `attendance/${docId}`);
+          handleCloudMutationError(err, OperationType.WRITE, `attendance/${docId}`);
         }
-      } else {
-        setWorkspace((prev) => {
-          const exists = prev.attendance.some((a) => a.id === docId);
-          return {
-            ...prev,
-            attendance: exists
-              ? prev.attendance.map((a) => (a.id === docId ? record : a))
-              : [record, ...prev.attendance],
-          };
-        });
       }
+      setWorkspace((prev) => {
+        const exists = prev.attendance.some((a) => a.id === docId);
+        return {
+          ...prev,
+          attendance: exists
+            ? prev.attendance.map((a) => (a.id === docId ? record : a))
+            : [record, ...prev.attendance],
+        };
+      });
     },
     [
       ownerUid,
@@ -3786,6 +4658,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       workspace.companyProfile,
       session,
       upsertCloudQrPass,
+      handleCloudMutationError,
     ]
   );
 
@@ -3888,16 +4761,21 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ...tsUpdate(),
           });
         } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `attendance/${existing.id}`);
+          handleCloudMutationError(err, OperationType.UPDATE, `attendance/${existing.id}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          attendance: prev.attendance.map((a) => (a.id === existing.id ? updatedRecord : a)),
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        attendance: prev.attendance.map((a) => (a.id === existing.id ? updatedRecord : a)),
+      }));
     },
-    [cloudConnected, session, workspace.attendance, workspace.employees]
+    [
+      cloudConnected,
+      session,
+      workspace.attendance,
+      workspace.employees,
+      handleCloudMutationError,
+    ]
   );
 
   const deleteAttendanceRecord = useCallback(
@@ -3980,19 +4858,18 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             await upsertCloudQrPass(employee, employee.qrToken, { attendance: nextAttendance });
           }
         } catch (err) {
-          handleFirestoreError(err, OperationType.DELETE, `attendance/${docId}`);
+          handleCloudMutationError(err, OperationType.DELETE, `attendance/${docId}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          attendance: prev.attendance.filter(
-            (a) => a.id !== docId && !(a.date === date && a.employeeId === employeeId)
-          ),
-          paymentDeletionLogs: auditLog
-            ? [auditLog, ...(prev.paymentDeletionLogs || [])]
-            : prev.paymentDeletionLogs || [],
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        attendance: prev.attendance.filter(
+          (a) => a.id !== docId && !(a.date === date && a.employeeId === employeeId)
+        ),
+        paymentDeletionLogs: auditLog
+          ? [auditLog, ...(prev.paymentDeletionLogs || [])]
+          : prev.paymentDeletionLogs || [],
+      }));
     },
     [
       cloudConnected,
@@ -4002,6 +4879,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       workspace.employees,
       workspace.attendance,
       upsertCloudQrPass,
+      handleCloudMutationError,
     ]
   );
 
@@ -4196,14 +5074,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ...tsCreate(),
           });
         } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, `advances/${id}`);
+          handleCloudMutationError(err, OperationType.CREATE, `advances/${id}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          advances: [advance, ...prev.advances],
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        advances: [advance, ...prev.advances],
+      }));
 
       return { advance, whatsappMessage, updatedNetBalance: payrollAfter.netPayable };
     },
@@ -4218,6 +5095,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       workspace.settlements,
       workspace.companyProfile,
       session,
+      handleCloudMutationError,
     ]
   );
 
@@ -4324,27 +5202,26 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             await batch.commit();
           }
         } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, 'advances');
+          handleCloudMutationError(err, OperationType.UPDATE, 'advances');
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          advances: prev.advances.map((a) =>
-            idSet.has(a.id)
-              ? {
-                  ...a,
-                  approvalStatus: input.decision,
-                  approvedByName: approverName,
-                  approvedAt: nowIso,
-                  ...(cleanNote ? { approvalNote: cleanNote } : {}),
-                  updatedAt: nowIso,
-                }
-              : a
-          ),
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        advances: prev.advances.map((a) =>
+          idSet.has(a.id)
+            ? {
+                ...a,
+                approvalStatus: input.decision,
+                approvedByName: approverName,
+                approvedAt: nowIso,
+                ...(cleanNote ? { approvalNote: cleanNote } : {}),
+                updatedAt: nowIso,
+              }
+            : a
+        ),
+      }));
     },
-    [cloudConnected, session, workspace.companyProfile]
+    [cloudConnected, session, workspace.companyProfile, handleCloudMutationError]
   );
 
   const markAdvanceWhatsappShared = useCallback(
@@ -4357,18 +5234,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ...tsUpdate(),
           });
         } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `advances/${advanceId}`);
+          handleCloudMutationError(err, OperationType.UPDATE, `advances/${advanceId}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          advances: prev.advances.map((a) =>
-            a.id === advanceId ? { ...a, whatsappShared: true, updatedAt: nowIso } : a
-          ),
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        advances: prev.advances.map((a) =>
+          a.id === advanceId ? { ...a, whatsappShared: true, updatedAt: nowIso } : a
+        ),
+      }));
     },
-    [cloudConnected]
+    [cloudConnected, handleCloudMutationError]
   );
 
   const acknowledgeAdvance = useCallback(
@@ -4407,26 +5283,25 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ...tsUpdate(),
           });
         } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `advances/${advanceId}`);
+          handleCloudMutationError(err, OperationType.UPDATE, `advances/${advanceId}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          advances: prev.advances.map((a) =>
-            a.id === advanceId
-              ? {
-                  ...a,
-                  acknowledged: true,
-                  acknowledgedAt: nowIso,
-                  acknowledgedBy: actorLabel,
-                  updatedAt: nowIso,
-                }
-              : a
-          ),
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        advances: prev.advances.map((a) =>
+          a.id === advanceId
+            ? {
+                ...a,
+                acknowledged: true,
+                acknowledgedAt: nowIso,
+                acknowledgedBy: actorLabel,
+                updatedAt: nowIso,
+              }
+            : a
+        ),
+      }));
     },
-    [cloudConnected, workspace.advances, workspace.employees, session]
+    [cloudConnected, workspace.advances, workspace.employees, session, handleCloudMutationError]
   );
 
   const recordAdvanceFollowUpSent = useCallback(
@@ -4459,26 +5334,25 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ...tsUpdate(),
           });
         } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `advances/${advanceId}`);
+          handleCloudMutationError(err, OperationType.UPDATE, `advances/${advanceId}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          advances: prev.advances.map((a) =>
-            a.id === advanceId
-              ? {
-                  ...a,
-                  whatsappShared: true,
-                  followUpSentAt: nowIso,
-                  followUpCount: nextCount,
-                  updatedAt: nowIso,
-                }
-              : a
-          ),
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        advances: prev.advances.map((a) =>
+          a.id === advanceId
+            ? {
+                ...a,
+                whatsappShared: true,
+                followUpSentAt: nowIso,
+                followUpCount: nextCount,
+                updatedAt: nowIso,
+              }
+            : a
+        ),
+      }));
     },
-    [cloudConnected, workspace.advances, workspace.employees, session]
+    [cloudConnected, workspace.advances, workspace.employees, session, handleCloudMutationError]
   );
 
   const addExpense = useCallback(
@@ -4593,18 +5467,24 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ...tsCreate(),
           });
         } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, `expenses/${id}`);
+          handleCloudMutationError(err, OperationType.CREATE, `expenses/${id}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          expenses: [expense, ...prev.expenses],
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        expenses: [expense, ...prev.expenses],
+      }));
 
       return expense;
     },
-    [ownerUid, cloudConnected, workspace.projects, workspace.towers, session]
+    [
+      ownerUid,
+      cloudConnected,
+      workspace.projects,
+      workspace.towers,
+      session,
+      handleCloudMutationError,
+    ]
   );
 
   const reviewSupervisorExpense = useCallback(
@@ -4620,18 +5500,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ...tsUpdate(),
           });
         } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `expenses/${expenseId}`);
+          handleCloudMutationError(err, OperationType.UPDATE, `expenses/${expenseId}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          expenses: prev.expenses.map((e) =>
-            e.id === expenseId ? { ...e, reimbursementStatus: status, updatedAt: nowIso } : e
-          ),
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        expenses: prev.expenses.map((e) =>
+          e.id === expenseId ? { ...e, reimbursementStatus: status, updatedAt: nowIso } : e
+        ),
+      }));
     },
-    [cloudConnected, session]
+    [cloudConnected, session, handleCloudMutationError]
   );
 
   const deleteExpense = useCallback(
@@ -4643,16 +5522,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         try {
           await deleteDoc(doc(db, 'expenses', expenseId));
         } catch (err) {
-          handleFirestoreError(err, OperationType.DELETE, `expenses/${expenseId}`);
+          handleCloudMutationError(err, OperationType.DELETE, `expenses/${expenseId}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          expenses: prev.expenses.filter((e) => e.id !== expenseId),
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        expenses: prev.expenses.filter((e) => e.id !== expenseId),
+      }));
     },
-    [cloudConnected, session]
+    [cloudConnected, session, handleCloudMutationError]
   );
 
   const recordSettlement = useCallback(
@@ -4740,18 +5618,26 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ...tsCreate(),
           });
         } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, `settlements/${id}`);
+          handleCloudMutationError(err, OperationType.CREATE, `settlements/${id}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          settlements: [settlement, ...prev.settlements],
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        settlements: [settlement, ...prev.settlements],
+      }));
 
       return settlement;
     },
-    [ownerUid, cloudConnected, workspace.employees, workspace.attendance, workspace.advances, workspace.settlements, session]
+    [
+      ownerUid,
+      cloudConnected,
+      workspace.employees,
+      workspace.attendance,
+      workspace.advances,
+      workspace.settlements,
+      session,
+      handleCloudMutationError,
+    ]
   );
 
   const updateAdvance = useCallback(
@@ -4822,16 +5708,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ...tsUpdate(),
           });
         } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `advances/${advanceId}`);
+          handleCloudMutationError(err, OperationType.UPDATE, `advances/${advanceId}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          advances: prev.advances.map((a) => (a.id === advanceId ? updated : a)),
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        advances: prev.advances.map((a) => (a.id === advanceId ? updated : a)),
+      }));
     },
-    [cloudConnected, session, workspace.advances]
+    [cloudConnected, session, workspace.advances, handleCloudMutationError]
   );
 
   const deleteAdvance = useCallback(
@@ -4900,19 +5785,18 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             await deleteDoc(doc(db, 'advances', advanceId));
           }
         } catch (err) {
-          handleFirestoreError(err, OperationType.DELETE, `advances/${advanceId}`);
+          handleCloudMutationError(err, OperationType.DELETE, `advances/${advanceId}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          advances: prev.advances.filter((a) => a.id !== advanceId),
-          paymentDeletionLogs: auditLog
-            ? [auditLog, ...(prev.paymentDeletionLogs || [])]
-            : prev.paymentDeletionLogs || [],
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        advances: prev.advances.filter((a) => a.id !== advanceId),
+        paymentDeletionLogs: auditLog
+          ? [auditLog, ...(prev.paymentDeletionLogs || [])]
+          : prev.paymentDeletionLogs || [],
+      }));
     },
-    [cloudConnected, ownerUid, session, user, workspace.advances]
+    [cloudConnected, ownerUid, session, user, workspace.advances, handleCloudMutationError]
   );
 
   const deleteSettlement = useCallback(
@@ -4982,19 +5866,18 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             await deleteDoc(doc(db, 'settlements', settlementId));
           }
         } catch (err) {
-          handleFirestoreError(err, OperationType.DELETE, `settlements/${settlementId}`);
+          handleCloudMutationError(err, OperationType.DELETE, `settlements/${settlementId}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          settlements: prev.settlements.filter((s) => s.id !== settlementId),
-          paymentDeletionLogs: auditLog
-            ? [auditLog, ...(prev.paymentDeletionLogs || [])]
-            : prev.paymentDeletionLogs || [],
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        settlements: prev.settlements.filter((s) => s.id !== settlementId),
+        paymentDeletionLogs: auditLog
+          ? [auditLog, ...(prev.paymentDeletionLogs || [])]
+          : prev.paymentDeletionLogs || [],
+      }));
     },
-    [cloudConnected, ownerUid, session, user, workspace.settlements]
+    [cloudConnected, ownerUid, session, user, workspace.settlements, handleCloudMutationError]
   );
 
   const addDailySiteLog = useCallback(
@@ -5063,18 +5946,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ...tsCreate(),
           });
         } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, `site_logs/${id}`);
+          handleCloudMutationError(err, OperationType.CREATE, `site_logs/${id}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          dailySiteLogs: [logEntry, ...(prev.dailySiteLogs || [])],
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        dailySiteLogs: [logEntry, ...(prev.dailySiteLogs || [])],
+      }));
 
       return logEntry;
     },
-    [ownerUid, cloudConnected, workspace.projects, workspace.towers, session]
+    [ownerUid, cloudConnected, workspace.projects, workspace.towers, session, handleCloudMutationError]
   );
 
   const deleteDailySiteLog = useCallback(
@@ -5086,16 +5968,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         try {
           await deleteDoc(doc(db, 'site_logs', logId));
         } catch (err) {
-          handleFirestoreError(err, OperationType.DELETE, `site_logs/${logId}`);
+          handleCloudMutationError(err, OperationType.DELETE, `site_logs/${logId}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          dailySiteLogs: (prev.dailySiteLogs || []).filter((l) => l.id !== logId),
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        dailySiteLogs: (prev.dailySiteLogs || []).filter((l) => l.id !== logId),
+      }));
     },
-    [cloudConnected, session]
+    [cloudConnected, session, handleCloudMutationError]
   );
 
   // --- Quotations, Invoices & GST Tax Invoices ---
@@ -5243,17 +6124,24 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ...tsCreate(),
           });
         } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, `billing_docs/${id}`);
+          handleCloudMutationError(err, OperationType.CREATE, `billing_docs/${id}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          billingDocuments: [docRecord, ...(prev.billingDocuments || [])],
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        billingDocuments: [docRecord, ...(prev.billingDocuments || [])],
+      }));
       return docRecord;
     },
-    [ownerUid, cloudConnected, workspace.projects, workspace.towers, workspace.billingDocuments, session]
+    [
+      ownerUid,
+      cloudConnected,
+      workspace.projects,
+      workspace.towers,
+      workspace.billingDocuments,
+      session,
+      handleCloudMutationError,
+    ]
   );
 
   const updateBillingDocument = useCallback(
@@ -5415,18 +6303,24 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ...tsUpdate(),
           });
         } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `billing_docs/${docId}`);
+          handleCloudMutationError(err, OperationType.UPDATE, `billing_docs/${docId}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          billingDocuments: (prev.billingDocuments || []).map((d) =>
-            d.id === docId ? updatedDoc : d
-          ),
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        billingDocuments: (prev.billingDocuments || []).map((d) =>
+          d.id === docId ? updatedDoc : d
+        ),
+      }));
     },
-    [cloudConnected, workspace.billingDocuments, workspace.projects, workspace.towers, session]
+    [
+      cloudConnected,
+      workspace.billingDocuments,
+      workspace.projects,
+      workspace.towers,
+      session,
+      handleCloudMutationError,
+    ]
   );
 
   const convertBillingDocument = useCallback(
@@ -5481,16 +6375,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         try {
           await deleteDoc(doc(db, 'billing_docs', docId));
         } catch (err) {
-          handleFirestoreError(err, OperationType.DELETE, `billing_docs/${docId}`);
+          handleCloudMutationError(err, OperationType.DELETE, `billing_docs/${docId}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          billingDocuments: (prev.billingDocuments || []).filter((d) => d.id !== docId),
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        billingDocuments: (prev.billingDocuments || []).filter((d) => d.id !== docId),
+      }));
     },
-    [cloudConnected, session]
+    [cloudConnected, session, handleCloudMutationError]
   );
 
   // --- Documents Drive & Smart Document Storage ---
@@ -5620,24 +6513,23 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             });
           }
         } catch (err) {
-          handleFirestoreError(
+          handleCloudMutationError(
             err,
             existing ? OperationType.UPDATE : OperationType.CREATE,
             `company_documents/${id}`
           );
         }
-      } else {
-        setWorkspace((prev) => {
-          const current = prev.companyDocuments || [];
-          const next = existing
-            ? current.map((d) => (d.id === id ? record : d))
-            : [record, ...current];
-          return {
-            ...prev,
-            companyDocuments: next,
-          };
-        });
       }
+      setWorkspace((prev) => {
+        const current = prev.companyDocuments || [];
+        const next = existing
+          ? current.map((d) => (d.id === id ? record : d))
+          : [record, ...current];
+        return {
+          ...prev,
+          companyDocuments: next,
+        };
+      });
 
       return record;
     },
@@ -5648,6 +6540,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       workspace.companyDocuments,
       workspace.employees,
       workspace.companyProfile,
+      handleCloudMutationError,
     ]
   );
 
@@ -5676,26 +6569,31 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ...tsUpdate(),
           });
         } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `company_documents/${docId}`);
+          handleCloudMutationError(err, OperationType.UPDATE, `company_documents/${docId}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          companyDocuments: (prev.companyDocuments || []).map((d) =>
-            d.id === docId
-              ? {
-                  ...d,
-                  approvalStatus: 'approved',
-                  approvedByName: approver,
-                  approvedAt: nowIso,
-                  updatedAt: nowIso,
-                }
-              : d
-          ),
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        companyDocuments: (prev.companyDocuments || []).map((d) =>
+          d.id === docId
+            ? {
+                ...d,
+                approvalStatus: 'approved',
+                approvedByName: approver,
+                approvedAt: nowIso,
+                updatedAt: nowIso,
+              }
+            : d
+        ),
+      }));
     },
-    [cloudConnected, session, workspace.companyDocuments, workspace.companyProfile]
+    [
+      cloudConnected,
+      session,
+      workspace.companyDocuments,
+      workspace.companyProfile,
+      handleCloudMutationError,
+    ]
   );
 
   const deleteCompanyDocument = useCallback(
@@ -5707,16 +6605,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         try {
           await deleteDoc(doc(db, 'company_documents', docId));
         } catch (err) {
-          handleFirestoreError(err, OperationType.DELETE, `company_documents/${docId}`);
+          handleCloudMutationError(err, OperationType.DELETE, `company_documents/${docId}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          companyDocuments: (prev.companyDocuments || []).filter((d) => d.id !== docId),
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        companyDocuments: (prev.companyDocuments || []).filter((d) => d.id !== docId),
+      }));
     },
-    [cloudConnected, session]
+    [cloudConnected, session, handleCloudMutationError]
   );
 
   const sendTeamMessage = useCallback(
@@ -5812,18 +6709,19 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ...tsCreate(),
           });
         } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, `team_messages/${id}`);
+          handleCloudMutationError(err, OperationType.CREATE, `team_messages/${id}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          teamMessages: [...(prev.teamMessages || []), msg],
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        teamMessages: (prev.teamMessages || []).some((m) => m.id === msg.id)
+          ? prev.teamMessages || []
+          : [...(prev.teamMessages || []), msg],
+      }));
 
       return msg;
     },
-    [cloudConnected, ownerUid, session, workspace.companyProfile]
+    [cloudConnected, ownerUid, session, workspace.companyProfile, handleCloudMutationError]
   );
 
   const markTeamThreadRead = useCallback(
@@ -5852,25 +6750,24 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           }
           await batch.commit();
         } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, 'team_messages');
+          handleCloudMutationError(err, OperationType.UPDATE, 'team_messages');
         }
-      } else {
-        const unreadIds = new Set(unread.map((m) => m.id));
-        setWorkspace((prev) => ({
-          ...prev,
-          teamMessages: (prev.teamMessages || []).map((m) =>
-            unreadIds.has(m.id)
-              ? {
-                  ...m,
-                  readByIds: Array.from(new Set([...(m.readByIds || []), actorId])).slice(0, 200),
-                  updatedAt: nowIso,
-                }
-              : m
-          ),
-        }));
       }
+      const unreadIds = new Set(unread.map((m) => m.id));
+      setWorkspace((prev) => ({
+        ...prev,
+        teamMessages: (prev.teamMessages || []).map((m) =>
+          unreadIds.has(m.id)
+            ? {
+                ...m,
+                readByIds: Array.from(new Set([...(m.readByIds || []), actorId])).slice(0, 200),
+                updatedAt: nowIso,
+              }
+            : m
+        ),
+      }));
     },
-    [cloudConnected, session, workspace.teamMessages]
+    [cloudConnected, session, workspace.teamMessages, handleCloudMutationError]
   );
 
   const savePhotoInspectionReport = useCallback<StoreContextValue['savePhotoInspectionReport']>(
@@ -5920,7 +6817,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           session?.displayName || user?.displayName || 'AVY INFRA Admin',
           100
         ),
-        reportedByRole: session?.role === 'supervisor' ? 'supervisor' : 'admin',
+        reportedByRole:
+          session?.role === 'supervisor' || session?.role === 'qc' ? session.role : 'admin',
         summaryNotes: clampString(input.summaryNotes || '', 600),
         status: input.status,
         priority: input.priority,
@@ -6038,20 +6936,19 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             }
           }
         } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, `photo_reports/${reportId}`);
+          handleCloudMutationError(err, OperationType.WRITE, `photo_reports/${reportId}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          photoReports: existingReport
-            ? (prev.photoReports || []).map((r) => (r.id === reportId ? cleanReport : r))
-            : [cleanReport, ...(prev.photoReports || [])],
-          photoReportItems: [
-            ...(prev.photoReportItems || []).filter((i) => i.reportId !== reportId),
-            ...nextItems,
-          ],
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        photoReports: existingReport
+          ? (prev.photoReports || []).map((r) => (r.id === reportId ? cleanReport : r))
+          : [cleanReport, ...(prev.photoReports || [])],
+        photoReportItems: [
+          ...(prev.photoReportItems || []).filter((i) => i.reportId !== reportId),
+          ...nextItems,
+        ],
+      }));
 
       return { report: cleanReport, items: nextItems };
     },
@@ -6064,6 +6961,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       workspace.photoReports,
       workspace.projects,
       workspace.towers,
+      handleCloudMutationError,
     ]
   );
 
@@ -6094,26 +6992,25 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ...tsUpdate(),
           });
         } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `photo_reports/${reportId}`);
+          handleCloudMutationError(err, OperationType.UPDATE, `photo_reports/${reportId}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          photoReports: (prev.photoReports || []).map((r) =>
-            r.id === reportId
-              ? {
-                  ...r,
-                  status: nextStatus,
-                  priority: nextPriority,
-                  summaryNotes: nextSummary,
-                  updatedAt: nowIso,
-                }
-              : r
-          ),
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        photoReports: (prev.photoReports || []).map((r) =>
+          r.id === reportId
+            ? {
+                ...r,
+                status: nextStatus,
+                priority: nextPriority,
+                summaryNotes: nextSummary,
+                updatedAt: nowIso,
+              }
+            : r
+        ),
+      }));
     },
-    [cloudConnected, session, workspace.photoReports]
+    [cloudConnected, session, workspace.photoReports, handleCloudMutationError]
   );
 
   const deletePhotoInspectionReport = useCallback(
@@ -6133,17 +7030,16 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           batch.delete(doc(db, 'photo_reports', reportId));
           await batch.commit();
         } catch (err) {
-          handleFirestoreError(err, OperationType.DELETE, `photo_reports/${reportId}`);
+          handleCloudMutationError(err, OperationType.DELETE, `photo_reports/${reportId}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          photoReports: (prev.photoReports || []).filter((r) => r.id !== reportId),
-          photoReportItems: (prev.photoReportItems || []).filter((i) => i.reportId !== reportId),
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        photoReports: (prev.photoReports || []).filter((r) => r.id !== reportId),
+        photoReportItems: (prev.photoReportItems || []).filter((i) => i.reportId !== reportId),
+      }));
     },
-    [cloudConnected, session, workspace.photoReportItems]
+    [cloudConnected, session, workspace.photoReportItems, handleCloudMutationError]
   );
 
   const deletePhotoReportItem = useCallback(
@@ -6172,19 +7068,1348 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           }
           await batch.commit();
         } catch (err) {
-          handleFirestoreError(err, OperationType.DELETE, `photo_report_items/${itemId}`);
+          handleCloudMutationError(err, OperationType.DELETE, `photo_report_items/${itemId}`);
         }
-      } else {
-        setWorkspace((prev) => ({
-          ...prev,
-          photoReportItems: (prev.photoReportItems || []).filter((i) => i.id !== itemId),
-          photoReports: (prev.photoReports || []).map((r) =>
-            r.id === reportId ? { ...r, photoCount: remainingCount, updatedAt: nowIso } : r
-          ),
-        }));
       }
+      setWorkspace((prev) => ({
+        ...prev,
+        photoReportItems: (prev.photoReportItems || []).filter((i) => i.id !== itemId),
+        photoReports: (prev.photoReports || []).map((r) =>
+          r.id === reportId ? { ...r, photoCount: remainingCount, updatedAt: nowIso } : r
+        ),
+      }));
     },
-    [cloudConnected, session, workspace.photoReportItems, workspace.photoReports]
+    [
+      cloudConnected,
+      session,
+      workspace.photoReportItems,
+      workspace.photoReports,
+      handleCloudMutationError,
+    ]
+  );
+
+  // --- Machinery Stock, Custom Tools, Supervisor Bulk Issues & Crew Allotments ---
+  const addCustomToolType = useCallback<StoreContextValue['addCustomToolType']>(
+    async (toolName) => {
+      if (session && session.role !== 'admin') {
+        throw new Error('Only Admin can add permanent tools to the Custom Tool Catalog.');
+      }
+      const clean = clampString(toolName, 80);
+      if (!clean) throw new Error('Enter a valid custom tool name.');
+      const current = Array.isArray(workspace.companyProfile?.customToolCatalog)
+        ? workspace.companyProfile.customToolCatalog
+        : DEFAULT_CUSTOM_TOOLS;
+      const exists = current.some((t) => t.trim().toLowerCase() === clean.toLowerCase());
+      const nextCatalog = exists ? current : [...current, clean].slice(0, 40);
+      await updateCompanyProfile({ customToolCatalog: nextCatalog });
+      return nextCatalog;
+    },
+    [session, workspace.companyProfile?.customToolCatalog, updateCompanyProfile]
+  );
+
+  const removeCustomToolType = useCallback<StoreContextValue['removeCustomToolType']>(
+    async (toolName) => {
+      if (session && session.role !== 'admin') {
+        throw new Error('Only Admin can modify the Custom Tool Catalog.');
+      }
+      const current = Array.isArray(workspace.companyProfile?.customToolCatalog)
+        ? workspace.companyProfile.customToolCatalog
+        : DEFAULT_CUSTOM_TOOLS;
+      const nextCatalog = current.filter(
+        (t) => t.trim().toLowerCase() !== toolName.trim().toLowerCase()
+      );
+      await updateCompanyProfile({ customToolCatalog: nextCatalog });
+      return nextCatalog;
+    },
+    [session, workspace.companyProfile?.customToolCatalog, updateCompanyProfile]
+  );
+
+  const upsertMachineryStockItem = useCallback<StoreContextValue['upsertMachineryStockItem']>(
+    async (input) => {
+      if (session && session.role !== 'admin') {
+        throw new Error('Only Admin can update central machinery store stock quantities.');
+      }
+      const cleanName = clampString(input.itemName, 120);
+      if (!cleanName) throw new Error('Enter a valid item / machinery name.');
+      const totalQty = Math.max(0, Math.min(100000, Math.round(Number(input.totalQuantity) || 0)));
+      const notWorkingQty = Math.max(
+        0,
+        Math.min(totalQty, Math.round(Number(input.notWorkingQuantity) || 0))
+      );
+      const workingQty = Math.max(0, totalQty - notWorkingQty);
+      const nowIso = new Date().toISOString();
+
+      const existing = input.stockId
+        ? (workspace.machineryStock || []).find((s) => s.id === input.stockId)
+        : (workspace.machineryStock || []).find((s) => {
+            if (s.itemCategory !== input.itemCategory) return false;
+            if (input.itemCategory === 'consumable') {
+              return (
+                s.consumableKey === input.consumableKey &&
+                (input.consumableKey !== 'custom' ||
+                  s.itemName.trim().toLowerCase() === cleanName.toLowerCase())
+              );
+            }
+            if (input.itemCategory === 'custom_tool') {
+              return (
+                (s.customToolName || s.itemName).trim().toLowerCase() ===
+                (input.customToolName || cleanName).trim().toLowerCase()
+              );
+            }
+            return (
+              s.machineType === input.machineType &&
+              (s.spatakTileSizeMm || '') === (input.spatakTileSizeMm || '')
+            );
+          });
+
+      const id =
+        existing?.id || sanitizeId(`mstk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
+      const cleanCustomToolName =
+        input.itemCategory === 'custom_tool'
+          ? clampString(input.customToolName || cleanName, 80)
+          : clampString(input.customToolName, 80);
+
+      const record: MachineryStockItem = {
+        id,
+        ownerId: ownerUid,
+        itemCategory: input.itemCategory,
+        ...(input.itemCategory !== 'consumable' && input.machineType
+          ? { machineType: input.machineType }
+          : input.itemCategory === 'custom_tool'
+            ? { machineType: 'Other' as MachineryType }
+            : {}),
+        ...(cleanCustomToolName ? { customToolName: cleanCustomToolName } : {}),
+        ...(input.spatakTileSizeMm ? { spatakTileSizeMm: input.spatakTileSizeMm } : {}),
+        ...(input.itemCategory === 'consumable' && input.consumableKey
+          ? { consumableKey: input.consumableKey }
+          : {}),
+        itemName: cleanName,
+        unitLabel: clampString(input.unitLabel || 'Nos', 24) || 'Nos',
+        totalQuantity: totalQty,
+        workingQuantity: workingQty,
+        notWorkingQuantity: notWorkingQty,
+        notes: clampString(input.notes, 300),
+        updatedByName: clampString(session?.displayName || 'AVY INFRA Admin', 100),
+        createdAt: existing?.createdAt || nowIso,
+        updatedAt: nowIso,
+      };
+
+      if (cloudConnected) {
+        const { id: _omitId, createdAt: _omitC, updatedAt: _omitU, ...firestoreFields } = record;
+        try {
+          if (existing) {
+            await updateDoc(doc(db, 'machinery_stock', id), {
+              ...stripUndefinedDeep(firestoreFields),
+              ...tsUpdate(),
+            });
+          } else {
+            await setDoc(doc(db, 'machinery_stock', id), {
+              ...stripUndefinedDeep(firestoreFields),
+              ...tsCreate(),
+            });
+          }
+        } catch (err) {
+          handleCloudMutationError(err, OperationType.WRITE, `machinery_stock/${id}`);
+        }
+      }
+
+      setWorkspace((prev) => ({
+        ...prev,
+        machineryStock: existing
+          ? (prev.machineryStock || []).map((s) => (s.id === id ? record : s))
+          : [record, ...(prev.machineryStock || [])],
+      }));
+
+      if (input.itemCategory === 'custom_tool' && cleanCustomToolName) {
+        const catalog = workspace.companyProfile?.customToolCatalog || DEFAULT_CUSTOM_TOOLS;
+        if (!catalog.some((t) => t.trim().toLowerCase() === cleanCustomToolName.toLowerCase())) {
+          await addCustomToolType(cleanCustomToolName);
+        }
+      }
+
+      return record;
+    },
+    [
+      cloudConnected,
+      ownerUid,
+      session,
+      workspace.machineryStock,
+      workspace.companyProfile?.customToolCatalog,
+      addCustomToolType,
+      handleCloudMutationError,
+    ]
+  );
+
+  const deleteMachineryStockItem = useCallback<StoreContextValue['deleteMachineryStockItem']>(
+    async (stockId) => {
+      if (session && session.role !== 'admin') {
+        throw new Error('Only Admin can delete stock rows.');
+      }
+      if (cloudConnected) {
+        try {
+          await deleteDoc(doc(db, 'machinery_stock', stockId));
+        } catch (err) {
+          handleCloudMutationError(err, OperationType.DELETE, `machinery_stock/${stockId}`);
+        }
+      }
+      setWorkspace((prev) => ({
+        ...prev,
+        machineryStock: (prev.machineryStock || []).filter((s) => s.id !== stockId),
+      }));
+    },
+    [cloudConnected, session, handleCloudMutationError]
+  );
+
+  const issueBulkMachineryToSupervisor = useCallback<
+    StoreContextValue['issueBulkMachineryToSupervisor']
+  >(
+    async (input) => {
+      if (session && session.role !== 'admin') {
+        throw new Error('Only Admin can issue bulk machinery and blades/carbons to supervisors.');
+      }
+      const proj = workspace.projects.find((p) => p.id === input.projectId);
+      const twr = workspace.towers.find((t) => t.id === input.towerId);
+      if (!proj || !twr) {
+        throw new Error('Select a valid Project and Tower for bulk issue.');
+      }
+      const sup = workspace.employees.find((e) => e.id === input.supervisorId);
+      if (!sup || sup.status !== 'active') {
+        throw new Error('Select an active Supervisor to issue machinery stock.');
+      }
+      const qty = Math.max(0, Math.min(5000, Math.round(Number(input.quantityIssued) || 0)));
+      const notWorking = Math.max(
+        0,
+        Math.min(qty, Math.round(Number(input.notWorkingQuantity) || 0))
+      );
+      const partsSum =
+        Math.max(0, Number(input.spatakBladesIssued) || 0) +
+        Math.max(0, Number(input.cutterBladesIssued) || 0) +
+        Math.max(0, Number(input.mixerRodsIssued) || 0) +
+        Math.max(0, Number(input.mixerCarbonsIssued) || 0) +
+        Math.max(0, Number(input.cutterCarbonsIssued) || 0) +
+        Math.max(0, Number(input.grinderCarbonsIssued) || 0) +
+        Math.max(0, Number(input.grinderBladesIssued) || 0) +
+        Math.max(0, Number(input.customConsumableIssued) || 0);
+      if (qty === 0 && partsSum === 0) {
+        throw new Error('Enter at least 1 machine quantity or bulk blades/carbons quantity.');
+      }
+
+      const cleanCustomTool =
+        input.machineType === 'Other' ? clampString(input.customToolName, 80) : '';
+      if (input.machineType === 'Other' && !cleanCustomTool) {
+        throw new Error('Enter the Custom Tool name for custom machinery issue.');
+      }
+
+      const nowIso = new Date().toISOString();
+      const id = sanitizeId(`supiss_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
+      const issueCode = generateSupervisorIssueCode(workspace.supervisorMachineryIssues || []);
+
+      const record: SupervisorMachineryIssue = {
+        id,
+        ownerId: ownerUid,
+        issueCode,
+        projectId: proj.id,
+        projectName: clampString(proj.name, 120) || 'Project',
+        towerId: twr.id,
+        towerName: clampString(twr.name, 80) || 'Tower',
+        supervisorId: sup.id,
+        supervisorEmpCode: sup.empCode,
+        supervisorName: sup.fullName,
+        machineType: input.machineType,
+        ...(cleanCustomTool ? { customToolName: cleanCustomTool } : {}),
+        spatakTileSizeMm:
+          input.machineType === 'Spatak Machine' ? input.spatakTileSizeMm || '1200' : '',
+        machineName:
+          clampString(input.machineName || cleanCustomTool || input.machineType, 120) ||
+          input.machineType,
+        quantityIssued: qty,
+        notWorkingQuantity: notWorking,
+        spatakBladesIssued: Math.max(0, Math.round(Number(input.spatakBladesIssued) || 0)),
+        cutterBladesIssued: Math.max(0, Math.round(Number(input.cutterBladesIssued) || 0)),
+        mixerRodsIssued: Math.max(0, Math.round(Number(input.mixerRodsIssued) || 0)),
+        mixerCarbonsIssued: Math.max(0, Math.round(Number(input.mixerCarbonsIssued) || 0)),
+        cutterCarbonsIssued: Math.max(0, Math.round(Number(input.cutterCarbonsIssued) || 0)),
+        grinderCarbonsIssued: Math.max(0, Math.round(Number(input.grinderCarbonsIssued) || 0)),
+        grinderBladesIssued: Math.max(0, Math.round(Number(input.grinderBladesIssued) || 0)),
+        ...(input.customConsumableName?.trim()
+          ? { customConsumableName: clampString(input.customConsumableName, 80) }
+          : {}),
+        ...(input.customConsumableIssued !== undefined
+          ? {
+              customConsumableIssued: Math.max(
+                0,
+                Math.round(Number(input.customConsumableIssued) || 0)
+              ),
+            }
+          : {}),
+        issuedDate: clampString(input.issuedDate || getTodayIso(), 24),
+        status: 'active',
+        notes: clampString(input.notes, 400),
+        issuedByName: clampString(session?.displayName || 'AVY INFRA Admin', 100),
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      if (cloudConnected) {
+        const { id: _omitId, createdAt: _omitC, updatedAt: _omitU, ...firestoreFields } = record;
+        try {
+          await setDoc(doc(db, 'supervisor_machinery_issues', id), {
+            ...stripUndefinedDeep(firestoreFields),
+            ...tsCreate(),
+          });
+        } catch (err) {
+          handleCloudMutationError(
+            err,
+            OperationType.CREATE,
+            `supervisor_machinery_issues/${id}`
+          );
+        }
+      }
+
+      setWorkspace((prev) => ({
+        ...prev,
+        supervisorMachineryIssues: [record, ...(prev.supervisorMachineryIssues || [])],
+      }));
+
+      if (cleanCustomTool) {
+        const catalog = workspace.companyProfile?.customToolCatalog || DEFAULT_CUSTOM_TOOLS;
+        if (!catalog.some((t) => t.trim().toLowerCase() === cleanCustomTool.toLowerCase())) {
+          await addCustomToolType(cleanCustomTool);
+        }
+      }
+
+      return record;
+    },
+    [
+      cloudConnected,
+      ownerUid,
+      session,
+      workspace.employees,
+      workspace.projects,
+      workspace.towers,
+      workspace.supervisorMachineryIssues,
+      workspace.companyProfile?.customToolCatalog,
+      addCustomToolType,
+      handleCloudMutationError,
+    ]
+  );
+
+  const updateSupervisorBulkIssue = useCallback<StoreContextValue['updateSupervisorBulkIssue']>(
+    async (issueId, patch) => {
+      if (session?.role === 'employee' || session?.role === 'qc') {
+        throw new Error('Only Admin or Supervisors can update issued machinery pools.');
+      }
+      const existing = (workspace.supervisorMachineryIssues || []).find((i) => i.id === issueId);
+      if (!existing) return;
+      if (session?.role === 'supervisor' && !canAccessTower(session, existing.towerId)) {
+        throw new Error('Supervisors can only update machinery issued to their assigned tower(s).');
+      }
+
+      const nextQty =
+        patch.quantityIssued !== undefined && session?.role !== 'supervisor'
+          ? Math.max(0, Math.min(5000, Math.round(Number(patch.quantityIssued) || 0)))
+          : existing.quantityIssued;
+      const nextNotWorking =
+        patch.notWorkingQuantity !== undefined
+          ? Math.max(0, Math.min(nextQty, Math.round(Number(patch.notWorkingQuantity) || 0)))
+          : Math.min(nextQty, existing.notWorkingQuantity);
+
+      const nowIso = new Date().toISOString();
+      const updated: SupervisorMachineryIssue = {
+        ...existing,
+        quantityIssued: nextQty,
+        notWorkingQuantity: nextNotWorking,
+        spatakBladesIssued:
+          patch.spatakBladesIssued !== undefined && session?.role !== 'supervisor'
+            ? Math.max(0, Math.round(Number(patch.spatakBladesIssued) || 0))
+            : existing.spatakBladesIssued,
+        cutterBladesIssued:
+          patch.cutterBladesIssued !== undefined && session?.role !== 'supervisor'
+            ? Math.max(0, Math.round(Number(patch.cutterBladesIssued) || 0))
+            : existing.cutterBladesIssued,
+        mixerRodsIssued:
+          patch.mixerRodsIssued !== undefined && session?.role !== 'supervisor'
+            ? Math.max(0, Math.round(Number(patch.mixerRodsIssued) || 0))
+            : existing.mixerRodsIssued,
+        mixerCarbonsIssued:
+          patch.mixerCarbonsIssued !== undefined && session?.role !== 'supervisor'
+            ? Math.max(0, Math.round(Number(patch.mixerCarbonsIssued) || 0))
+            : existing.mixerCarbonsIssued,
+        cutterCarbonsIssued:
+          patch.cutterCarbonsIssued !== undefined && session?.role !== 'supervisor'
+            ? Math.max(0, Math.round(Number(patch.cutterCarbonsIssued) || 0))
+            : existing.cutterCarbonsIssued,
+        grinderCarbonsIssued:
+          patch.grinderCarbonsIssued !== undefined && session?.role !== 'supervisor'
+            ? Math.max(0, Math.round(Number(patch.grinderCarbonsIssued) || 0))
+            : existing.grinderCarbonsIssued,
+        grinderBladesIssued:
+          patch.grinderBladesIssued !== undefined && session?.role !== 'supervisor'
+            ? Math.max(0, Math.round(Number(patch.grinderBladesIssued) || 0))
+            : existing.grinderBladesIssued,
+        status:
+          patch.status !== undefined && session?.role !== 'supervisor'
+            ? patch.status
+            : existing.status,
+        notes: patch.notes !== undefined ? clampString(patch.notes, 400) : existing.notes,
+        faultNotes:
+          patch.faultNotes !== undefined ? clampString(patch.faultNotes, 300) : existing.faultNotes,
+        updatedAt: nowIso,
+      };
+
+      if (cloudConnected) {
+        try {
+          await updateDoc(doc(db, 'supervisor_machinery_issues', issueId), {
+            quantityIssued: updated.quantityIssued,
+            notWorkingQuantity: updated.notWorkingQuantity,
+            spatakBladesIssued: updated.spatakBladesIssued,
+            cutterBladesIssued: updated.cutterBladesIssued,
+            mixerRodsIssued: updated.mixerRodsIssued,
+            mixerCarbonsIssued: updated.mixerCarbonsIssued,
+            cutterCarbonsIssued: updated.cutterCarbonsIssued,
+            grinderCarbonsIssued: updated.grinderCarbonsIssued,
+            grinderBladesIssued: updated.grinderBladesIssued,
+            status: updated.status,
+            notes: updated.notes,
+            faultNotes: updated.faultNotes || '',
+            ...tsUpdate(),
+          });
+        } catch (err) {
+          handleCloudMutationError(
+            err,
+            OperationType.UPDATE,
+            `supervisor_machinery_issues/${issueId}`
+          );
+        }
+      }
+
+      setWorkspace((prev) => ({
+        ...prev,
+        supervisorMachineryIssues: (prev.supervisorMachineryIssues || []).map((i) =>
+          i.id === issueId ? updated : i
+        ),
+      }));
+    },
+    [cloudConnected, session, workspace.supervisorMachineryIssues, handleCloudMutationError]
+  );
+
+  const deleteSupervisorBulkIssue = useCallback<StoreContextValue['deleteSupervisorBulkIssue']>(
+    async (issueId) => {
+      if (session && session.role !== 'admin') {
+        throw new Error('Only Admin can delete supervisor bulk issue batches.');
+      }
+      if (cloudConnected) {
+        try {
+          await deleteDoc(doc(db, 'supervisor_machinery_issues', issueId));
+        } catch (err) {
+          handleCloudMutationError(
+            err,
+            OperationType.DELETE,
+            `supervisor_machinery_issues/${issueId}`
+          );
+        }
+      }
+      setWorkspace((prev) => ({
+        ...prev,
+        supervisorMachineryIssues: (prev.supervisorMachineryIssues || []).filter(
+          (i) => i.id !== issueId
+        ),
+      }));
+    },
+    [cloudConnected, session, handleCloudMutationError]
+  );
+
+  const addMachineryAllotment = useCallback<StoreContextValue['addMachineryAllotment']>(
+    async (input) => {
+      if (session?.role === 'employee' || session?.role === 'qc') {
+        throw new Error('Only Admin or Site Supervisors can allot machinery to employees.');
+      }
+      const empCheck = validateEmployeeOnlyAllotment(input.employeeId, workspace.employees);
+      if (!empCheck.ok) {
+        throw new Error(empCheck.error);
+      }
+      const employee = empCheck.employee;
+      const proj = workspace.projects.find((p) => p.id === input.projectId);
+      if (!proj) throw new Error('Select a valid project for this machinery allotment.');
+      const twr = input.towerId ? workspace.towers.find((t) => t.id === input.towerId) : undefined;
+      if (session?.role === 'supervisor') {
+        if (twr && !canAccessTower(session, twr.id)) {
+          throw new Error('Supervisors can only allot machinery within their assigned tower(s).');
+        }
+        if (!canSupervisorUpdateEmployee(session, employee)) {
+          throw new Error('Supervisors can only allot machinery to crew in their assigned tower(s).');
+        }
+      }
+
+      const qty = Math.max(1, Math.min(500, Math.round(Number(input.quantity) || 1)));
+      const linkedIssue = input.bulkIssueId
+        ? (workspace.supervisorMachineryIssues || []).find((i) => i.id === input.bulkIssueId)
+        : undefined;
+      if (linkedIssue) {
+        const counts = computeIssueConditionCounts(
+          linkedIssue,
+          workspace.machineryAllotments || []
+        );
+        if (qty > counts.availableInHandQty) {
+          throw new Error(
+            `Only ${counts.availableInHandQty} unit(s) available in batch ${linkedIssue.issueCode} to allot.`
+          );
+        }
+      }
+
+      const cleanCustomTool =
+        input.machineType === 'Other' ? clampString(input.customToolName, 80) : '';
+      const assignedSupervisor = input.supervisorId
+        ? workspace.employees.find((e) => e.id === input.supervisorId)
+        : linkedIssue
+          ? workspace.employees.find((e) => e.id === linkedIssue.supervisorId)
+          : session?.role === 'supervisor' && session.employeeId
+            ? workspace.employees.find((e) => e.id === session.employeeId)
+            : twr
+              ? workspace.employees.find(
+                  (e) =>
+                    e.role === 'Supervisor' &&
+                    (e.assignedTowerIds?.includes(twr.id) || e.currentTowerId === twr.id)
+                )
+              : undefined;
+
+      const workingCondition: MachineryWorkingCondition =
+        input.workingCondition === 'not_working' || input.status === 'maintenance'
+          ? 'not_working'
+          : 'working';
+      const nextStatus: MachineryStatus =
+        workingCondition === 'not_working' ? 'maintenance' : input.status || 'allotted';
+
+      const nowIso = new Date().toISOString();
+      const id = sanitizeId(`mch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
+      const machineCode = generateMachineCode(
+        input.machineType,
+        workspace.machineryAllotments || []
+      );
+      const record: MachineryAllotment = {
+        id,
+        ownerId: ownerUid,
+        machineCode,
+        machineType: input.machineType,
+        ...(cleanCustomTool ? { customToolName: cleanCustomTool } : {}),
+        machineName:
+          clampString(input.machineName || cleanCustomTool || input.machineType, 120) ||
+          input.machineType,
+        spatakTileSizeMm:
+          input.machineType === 'Spatak Machine' ? input.spatakTileSizeMm || '1200' : '',
+        quantity: qty,
+        employeeId: employee.id,
+        empCode: employee.empCode,
+        employeeName: employee.fullName,
+        employeeRole: employee.role,
+        projectId: proj.id,
+        projectName: clampString(proj.name, 120) || 'Project',
+        towerId: twr?.id || linkedIssue?.towerId || '',
+        towerName: twr?.name || linkedIssue?.towerName || '',
+        ...(input.floorLabel?.trim() ? { floorLabel: clampString(input.floorLabel, 60) } : {}),
+        ...(input.flatNumber?.trim() ? { flatNumber: clampString(input.flatNumber, 32) } : {}),
+        ...(assignedSupervisor?.id || input.supervisorId
+          ? { supervisorId: assignedSupervisor?.id || input.supervisorId }
+          : {}),
+        ...(assignedSupervisor?.fullName ||
+        input.supervisorName ||
+        (session?.role === 'supervisor' ? session.displayName : '')
+          ? {
+              supervisorName: clampString(
+                assignedSupervisor?.fullName ||
+                  input.supervisorName ||
+                  (session?.role === 'supervisor' ? session.displayName : ''),
+                100
+              ),
+            }
+          : {}),
+        ...(linkedIssue ? { bulkIssueId: linkedIssue.id } : {}),
+        allottedDate: clampString(input.allottedDate || getTodayIso(), 24),
+        returnedDate: '',
+        status: nextStatus,
+        workingCondition,
+        ...(workingCondition === 'not_working'
+          ? {
+              faultReason: clampString(
+                input.faultReason || 'Reported not working during allotment',
+                240
+              ),
+              faultReportedAt: nowIso,
+              faultReportedByName: clampString(session?.displayName || 'Site Staff', 100),
+              faultReportedByRole: session?.role || 'admin',
+            }
+          : {}),
+        spatakBladesUsed: Math.max(0, Math.round(Number(input.spatakBladesUsed) || 0)),
+        cutterBladesUsed: Math.max(0, Math.round(Number(input.cutterBladesUsed) || 0)),
+        mixerRodsUsed: Math.max(0, Math.round(Number(input.mixerRodsUsed) || 0)),
+        mixerCarbonsUsed: Math.max(0, Math.round(Number(input.mixerCarbonsUsed) || 0)),
+        cutterCarbonsUsed: Math.max(0, Math.round(Number(input.cutterCarbonsUsed) || 0)),
+        grinderCarbonsUsed: Math.max(0, Math.round(Number(input.grinderCarbonsUsed) || 0)),
+        grinderBladesUsed: Math.max(0, Math.round(Number(input.grinderBladesUsed) || 0)),
+        notes: clampString(input.notes, 400),
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      if (cloudConnected) {
+        const { id: _omitId, createdAt: _omitC, updatedAt: _omitU, ...firestoreFields } = record;
+        try {
+          await setDoc(doc(db, 'machinery_allotments', id), {
+            ...stripUndefinedDeep(firestoreFields),
+            ...tsCreate(),
+          });
+        } catch (err) {
+          handleCloudMutationError(err, OperationType.CREATE, `machinery_allotments/${id}`);
+        }
+      }
+
+      setWorkspace((prev) => ({
+        ...prev,
+        machineryAllotments: [record, ...(prev.machineryAllotments || [])],
+      }));
+      return record;
+    },
+    [
+      cloudConnected,
+      ownerUid,
+      session,
+      workspace.employees,
+      workspace.machineryAllotments,
+      workspace.supervisorMachineryIssues,
+      workspace.projects,
+      workspace.towers,
+      handleCloudMutationError,
+    ]
+  );
+
+  const updateMachineryUsage = useCallback<StoreContextValue['updateMachineryUsage']>(
+    async (allotmentId, patch) => {
+      if (session?.role === 'employee' || session?.role === 'qc') {
+        throw new Error('Only Admin or Supervisors can update machinery usage.');
+      }
+      const existing = (workspace.machineryAllotments || []).find((m) => m.id === allotmentId);
+      if (!existing) return;
+      if (session?.role === 'supervisor' && existing.towerId && !canAccessTower(session, existing.towerId)) {
+        throw new Error('Supervisors can only update machinery in their assigned tower(s).');
+      }
+
+      let nextEmployee = workspace.employees.find((e) => e.id === existing.employeeId);
+      if (patch.employeeId && patch.employeeId !== existing.employeeId) {
+        const empCheck = validateEmployeeOnlyAllotment(patch.employeeId, workspace.employees);
+        if (!empCheck.ok) throw new Error(empCheck.error);
+        nextEmployee = empCheck.employee;
+      }
+      const nextProj = patch.projectId
+        ? workspace.projects.find((p) => p.id === patch.projectId)
+        : undefined;
+      const nextTwr =
+        patch.towerId !== undefined
+          ? workspace.towers.find((t) => t.id === patch.towerId)
+          : undefined;
+
+      const nextWorkingCondition: MachineryWorkingCondition =
+        patch.workingCondition !== undefined
+          ? patch.workingCondition
+          : patch.status === 'maintenance'
+            ? 'not_working'
+            : patch.status === 'allotted'
+              ? 'working'
+              : existing.workingCondition ||
+                (existing.status === 'maintenance' ? 'not_working' : 'working');
+
+      const nowIso = new Date().toISOString();
+      const updated: MachineryAllotment = {
+        ...existing,
+        machineType: patch.machineType ?? existing.machineType,
+        customToolName:
+          patch.customToolName !== undefined
+            ? clampString(patch.customToolName, 80)
+            : existing.customToolName,
+        machineName:
+          patch.machineName !== undefined
+            ? clampString(patch.machineName, 120) || existing.machineName
+            : existing.machineName,
+        spatakTileSizeMm:
+          patch.spatakTileSizeMm !== undefined
+            ? patch.spatakTileSizeMm
+            : existing.spatakTileSizeMm,
+        quantity:
+          patch.quantity !== undefined
+            ? Math.max(1, Math.min(500, Math.round(Number(patch.quantity) || 1)))
+            : existing.quantity || 1,
+        employeeId: nextEmployee?.id || existing.employeeId,
+        empCode: nextEmployee?.empCode || existing.empCode,
+        employeeName: nextEmployee?.fullName || existing.employeeName,
+        employeeRole: nextEmployee?.role || existing.employeeRole,
+        projectId: nextProj?.id || existing.projectId,
+        projectName: nextProj ? clampString(nextProj.name, 120) : existing.projectName,
+        towerId: patch.towerId !== undefined ? nextTwr?.id || '' : existing.towerId,
+        towerName: patch.towerId !== undefined ? nextTwr?.name || '' : existing.towerName,
+        floorLabel:
+          patch.floorLabel !== undefined ? clampString(patch.floorLabel, 60) : existing.floorLabel,
+        flatNumber:
+          patch.flatNumber !== undefined ? clampString(patch.flatNumber, 32) : existing.flatNumber,
+        supervisorId:
+          patch.supervisorId !== undefined ? patch.supervisorId : existing.supervisorId,
+        supervisorName:
+          patch.supervisorName !== undefined
+            ? clampString(patch.supervisorName, 100)
+            : existing.supervisorName,
+        bulkIssueId: patch.bulkIssueId !== undefined ? patch.bulkIssueId : existing.bulkIssueId,
+        allottedDate:
+          patch.allottedDate !== undefined
+            ? clampString(patch.allottedDate, 24)
+            : existing.allottedDate,
+        returnedDate:
+          patch.returnedDate !== undefined
+            ? clampString(patch.returnedDate, 24)
+            : existing.returnedDate,
+        status:
+          patch.status ??
+          (nextWorkingCondition === 'not_working' && existing.status !== 'returned'
+            ? 'maintenance'
+            : existing.status),
+        workingCondition: nextWorkingCondition,
+        faultReason:
+          patch.faultReason !== undefined
+            ? clampString(patch.faultReason, 240)
+            : nextWorkingCondition === 'working'
+              ? ''
+              : existing.faultReason,
+        spatakBladesUsed:
+          patch.spatakBladesUsed !== undefined
+            ? Math.max(0, Math.round(Number(patch.spatakBladesUsed) || 0))
+            : existing.spatakBladesUsed,
+        cutterBladesUsed:
+          patch.cutterBladesUsed !== undefined
+            ? Math.max(0, Math.round(Number(patch.cutterBladesUsed) || 0))
+            : existing.cutterBladesUsed,
+        mixerRodsUsed:
+          patch.mixerRodsUsed !== undefined
+            ? Math.max(0, Math.round(Number(patch.mixerRodsUsed) || 0))
+            : existing.mixerRodsUsed,
+        mixerCarbonsUsed:
+          patch.mixerCarbonsUsed !== undefined
+            ? Math.max(0, Math.round(Number(patch.mixerCarbonsUsed) || 0))
+            : existing.mixerCarbonsUsed,
+        cutterCarbonsUsed:
+          patch.cutterCarbonsUsed !== undefined
+            ? Math.max(0, Math.round(Number(patch.cutterCarbonsUsed) || 0))
+            : existing.cutterCarbonsUsed,
+        grinderCarbonsUsed:
+          patch.grinderCarbonsUsed !== undefined
+            ? Math.max(0, Math.round(Number(patch.grinderCarbonsUsed) || 0))
+            : existing.grinderCarbonsUsed,
+        grinderBladesUsed:
+          patch.grinderBladesUsed !== undefined
+            ? Math.max(0, Math.round(Number(patch.grinderBladesUsed) || 0))
+            : existing.grinderBladesUsed,
+        notes: patch.notes !== undefined ? clampString(patch.notes, 400) : existing.notes,
+        updatedAt: nowIso,
+      };
+
+      if (cloudConnected) {
+        try {
+          await updateDoc(doc(db, 'machinery_allotments', allotmentId), {
+            machineType: updated.machineType,
+            customToolName: updated.customToolName || '',
+            machineName: updated.machineName,
+            spatakTileSizeMm: updated.spatakTileSizeMm || '',
+            quantity: updated.quantity || 1,
+            employeeId: updated.employeeId,
+            empCode: updated.empCode,
+            employeeName: updated.employeeName,
+            employeeRole: updated.employeeRole,
+            projectId: updated.projectId,
+            projectName: updated.projectName,
+            towerId: updated.towerId || '',
+            towerName: updated.towerName || '',
+            floorLabel: updated.floorLabel || '',
+            flatNumber: updated.flatNumber || '',
+            supervisorId: updated.supervisorId || '',
+            supervisorName: updated.supervisorName || '',
+            bulkIssueId: updated.bulkIssueId || '',
+            allottedDate: updated.allottedDate,
+            returnedDate: updated.returnedDate || '',
+            status: updated.status,
+            workingCondition: updated.workingCondition || 'working',
+            faultReason: updated.faultReason || '',
+            spatakBladesUsed: updated.spatakBladesUsed,
+            cutterBladesUsed: updated.cutterBladesUsed,
+            mixerRodsUsed: updated.mixerRodsUsed,
+            mixerCarbonsUsed: updated.mixerCarbonsUsed,
+            cutterCarbonsUsed: updated.cutterCarbonsUsed,
+            grinderCarbonsUsed: updated.grinderCarbonsUsed,
+            grinderBladesUsed: updated.grinderBladesUsed,
+            notes: updated.notes,
+            ...tsUpdate(),
+          });
+        } catch (err) {
+          handleCloudMutationError(
+            err,
+            OperationType.UPDATE,
+            `machinery_allotments/${allotmentId}`
+          );
+        }
+      }
+      setWorkspace((prev) => ({
+        ...prev,
+        machineryAllotments: (prev.machineryAllotments || []).map((m) =>
+          m.id === allotmentId ? updated : m
+        ),
+      }));
+    },
+    [
+      cloudConnected,
+      session,
+      workspace.employees,
+      workspace.machineryAllotments,
+      workspace.projects,
+      workspace.towers,
+      handleCloudMutationError,
+    ]
+  );
+
+  const reportMachineryWorkingStatus = useCallback<
+    StoreContextValue['reportMachineryWorkingStatus']
+  >(
+    async ({ allotmentId, workingCondition, faultReason }) => {
+      if (session?.role === 'employee' || session?.role === 'qc') {
+        throw new Error('Only Admin or Site Supervisors can update machine working status.');
+      }
+      const existing = (workspace.machineryAllotments || []).find((m) => m.id === allotmentId);
+      if (!existing) throw new Error('Machinery allotment record not found.');
+      if (
+        session?.role === 'supervisor' &&
+        existing.towerId &&
+        !canAccessTower(session, existing.towerId)
+      ) {
+        throw new Error('Supervisors can only update machine status in their assigned tower(s).');
+      }
+
+      const nowIso = new Date().toISOString();
+      const actorName = clampString(session?.displayName || 'Site Staff', 100);
+      const actorRole: 'admin' | 'supervisor' =
+        session?.role === 'supervisor' ? 'supervisor' : 'admin';
+      const nextStatus: MachineryStatus =
+        workingCondition === 'not_working'
+          ? 'maintenance'
+          : existing.status === 'maintenance'
+            ? 'allotted'
+            : existing.status;
+      const cleanFaultReason =
+        workingCondition === 'not_working'
+          ? clampString(faultReason?.trim() || 'Machine marked not working on site', 240)
+          : '';
+
+      const updatedAllotment: MachineryAllotment = {
+        ...existing,
+        workingCondition,
+        status: nextStatus,
+        faultReason: cleanFaultReason,
+        faultReportedAt: workingCondition === 'not_working' ? nowIso : '',
+        faultReportedByName: workingCondition === 'not_working' ? actorName : '',
+        ...(workingCondition === 'not_working' ? { faultReportedByRole: actorRole } : {}),
+        updatedAt: nowIso,
+      };
+
+      const nextAllotments = (workspace.machineryAllotments || []).map((m) =>
+        m.id === allotmentId ? updatedAllotment : m
+      );
+
+      let updatedIssue: SupervisorMachineryIssue | null = null;
+      if (existing.bulkIssueId) {
+        const parentIssue = (workspace.supervisorMachineryIssues || []).find(
+          (i) => i.id === existing.bulkIssueId
+        );
+        if (parentIssue) {
+          const crewNotWorkingQty = nextAllotments
+            .filter((a) => a.bulkIssueId === parentIssue.id && a.status !== 'returned')
+            .reduce(
+              (sum, a) =>
+                sum +
+                ((a.workingCondition === 'not_working' || a.status === 'maintenance')
+                  ? Math.max(1, Math.round(Number(a.quantity) || 1))
+                  : 0),
+              0
+            );
+          const nextIssueFaultQty =
+            workingCondition === 'not_working'
+              ? Math.min(
+                  parentIssue.quantityIssued,
+                  Math.max(parentIssue.notWorkingQuantity || 0, crewNotWorkingQty)
+                )
+              : Math.min(parentIssue.quantityIssued, crewNotWorkingQty);
+          updatedIssue = {
+            ...parentIssue,
+            notWorkingQuantity: nextIssueFaultQty,
+            faultNotes:
+              workingCondition === 'not_working'
+                ? clampString(
+                    `${updatedAllotment.machineCode}: ${cleanFaultReason}`,
+                    300
+                  )
+                : nextIssueFaultQty === 0
+                  ? ''
+                  : parentIssue.faultNotes,
+            updatedAt: nowIso,
+          };
+        }
+      }
+
+      if (cloudConnected) {
+        try {
+          await updateDoc(doc(db, 'machinery_allotments', allotmentId), {
+            workingCondition,
+            status: nextStatus,
+            faultReason: cleanFaultReason,
+            faultReportedAt: updatedAllotment.faultReportedAt || '',
+            faultReportedByName: updatedAllotment.faultReportedByName || '',
+            ...(workingCondition === 'not_working' ? { faultReportedByRole: actorRole } : {}),
+            ...tsUpdate(),
+          });
+          if (updatedIssue) {
+            await updateDoc(doc(db, 'supervisor_machinery_issues', updatedIssue.id), {
+              notWorkingQuantity: updatedIssue.notWorkingQuantity,
+              faultNotes: updatedIssue.faultNotes || '',
+              ...tsUpdate(),
+            });
+          }
+        } catch (err) {
+          handleCloudMutationError(
+            err,
+            OperationType.UPDATE,
+            `machinery_allotments/${allotmentId}`
+          );
+        }
+      }
+
+      setWorkspace((prev) => ({
+        ...prev,
+        machineryAllotments: (prev.machineryAllotments || []).map((m) =>
+          m.id === allotmentId ? updatedAllotment : m
+        ),
+        supervisorMachineryIssues: updatedIssue
+          ? (prev.supervisorMachineryIssues || []).map((i) =>
+              i.id === updatedIssue!.id ? updatedIssue! : i
+            )
+          : prev.supervisorMachineryIssues || [],
+      }));
+    },
+    [
+      cloudConnected,
+      session,
+      workspace.machineryAllotments,
+      workspace.supervisorMachineryIssues,
+      handleCloudMutationError,
+    ]
+  );
+
+  const returnMachineryAllotment = useCallback<StoreContextValue['returnMachineryAllotment']>(
+    async (allotmentId, returnedDate) => {
+      await updateMachineryUsage(allotmentId, {
+        status: 'returned',
+        returnedDate: returnedDate || getTodayIso(),
+      });
+    },
+    [updateMachineryUsage]
+  );
+
+  const deleteMachineryAllotment = useCallback<StoreContextValue['deleteMachineryAllotment']>(
+    async (allotmentId) => {
+      if (session && session.role !== 'admin') {
+        throw new Error('Only Admin can delete machinery allotment records.');
+      }
+      if (cloudConnected) {
+        try {
+          await deleteDoc(doc(db, 'machinery_allotments', allotmentId));
+        } catch (err) {
+          handleCloudMutationError(
+            err,
+            OperationType.DELETE,
+            `machinery_allotments/${allotmentId}`
+          );
+        }
+      }
+      setWorkspace((prev) => ({
+        ...prev,
+        machineryAllotments: (prev.machineryAllotments || []).filter((m) => m.id !== allotmentId),
+      }));
+    },
+    [cloudConnected, session, handleCloudMutationError]
+  );
+
+  // --- Flat Tile Schedule & Pre-Work Material Readiness ---
+  const upsertFlatMaterialPlan = useCallback<StoreContextValue['upsertFlatMaterialPlan']>(
+    async (input) => {
+      if (session?.role === 'employee') {
+        throw new Error('Employee login cannot edit flat material plans.');
+      }
+      const flat = workspace.flats.find((f) => f.id === input.flatId);
+      if (!flat) throw new Error('Flat not found.');
+      const proj = workspace.projects.find((p) => p.id === flat.projectId);
+      const twr = workspace.towers.find((t) => t.id === flat.towerId);
+      if (!proj || !twr) throw new Error('Project or tower missing for this flat.');
+      if (session?.role === 'supervisor' && !canAccessTower(session, twr.id)) {
+        throw new Error('Supervisors can only update material readiness inside their assigned tower(s).');
+      }
+
+      const existing = (workspace.flatMaterialPlans || []).find((p) => p.flatId === flat.id);
+      const planId = existing?.id || sanitizeId(`fmp_${flat.id}`);
+      const nowIso = new Date().toISOString();
+      const cleanItems: FlatTileRequirementItem[] = (
+        input.tileItems && input.tileItems.length > 0
+          ? input.tileItems
+          : createDefaultTileRequirementItems(flat.unitType)
+      )
+        .slice(0, 30)
+        .map((it, idx) => ({
+          id: clampString(it.id || `tile_${idx + 1}`, 40),
+          areaName: clampString(it.areaName || 'Area', 60) || 'Area',
+          tileType: clampString(it.tileType || 'Vitrified Tile', 100) || 'Vitrified Tile',
+          tileSize: clampString(it.tileSize || '600 x 600 mm', 40) || '600 x 600 mm',
+          quantityPieces: Math.max(0, Math.round(Number(it.quantityPieces) || 0)),
+          quantityBoxes: Math.max(0, Math.round(Number(it.quantityBoxes) || 0)),
+          ...(it.notes ? { notes: clampString(it.notes, 160) } : {}),
+        }));
+
+      const nextPlan: FlatMaterialPlan = {
+        id: planId,
+        ownerId: ownerUid,
+        projectId: proj.id,
+        projectName: clampString(proj.name, 120) || 'Project',
+        towerId: twr.id,
+        towerName: clampString(twr.name, 80) || 'Tower',
+        flatId: flat.id,
+        floorNumber: flat.floorNumber,
+        unitNumber: flat.unitNumber,
+        unitType: flat.unitType,
+        tileItems: cleanItems,
+        tilesStatus: input.tilesStatus,
+        cementStatus: input.cementStatus,
+        chemicalStatus: input.chemicalStatus,
+        cementBagsCount: Math.max(0, Math.round(Number(input.cementBagsCount) || 0)),
+        chemicalBagsCount: Math.max(0, Math.round(Number(input.chemicalBagsCount) || 0)),
+        checkedByName: clampString(session?.displayName || 'Site Staff', 100),
+        checkedDate: clampString(input.checkedDate || getTodayIso(), 24),
+        remarks: clampString(input.remarks, 400),
+        createdAt: existing?.createdAt || nowIso,
+        updatedAt: nowIso,
+      };
+
+      if (cloudConnected) {
+        try {
+          if (existing) {
+            await updateDoc(doc(db, 'flat_material_plans', planId), {
+              tileItems: stripUndefinedDeep(nextPlan.tileItems),
+              tilesStatus: nextPlan.tilesStatus,
+              cementStatus: nextPlan.cementStatus,
+              chemicalStatus: nextPlan.chemicalStatus,
+              cementBagsCount: nextPlan.cementBagsCount,
+              chemicalBagsCount: nextPlan.chemicalBagsCount,
+              checkedByName: nextPlan.checkedByName || '',
+              checkedDate: nextPlan.checkedDate || '',
+              remarks: nextPlan.remarks || '',
+              ...tsUpdate(),
+            });
+          } else {
+            await setDoc(doc(db, 'flat_material_plans', planId), {
+              ...stripUndefinedDeep(nextPlan),
+              ...tsCreate(),
+            });
+          }
+        } catch (err) {
+          handleCloudMutationError(
+            err,
+            OperationType.WRITE,
+            `flat_material_plans/${planId}`
+          );
+        }
+      }
+
+      setWorkspace((prev) => ({
+        ...prev,
+        flatMaterialPlans: existing
+          ? (prev.flatMaterialPlans || []).map((p) => (p.id === planId ? nextPlan : p))
+          : [nextPlan, ...(prev.flatMaterialPlans || [])],
+      }));
+
+      return nextPlan;
+    },
+    [
+      cloudConnected,
+      ownerUid,
+      session,
+      workspace.flatMaterialPlans,
+      workspace.flats,
+      workspace.projects,
+      workspace.towers,
+      handleCloudMutationError,
+    ]
+  );
+
+  const applyFlatMaterialTemplateToFlats = useCallback<
+    StoreContextValue['applyFlatMaterialTemplateToFlats']
+  >(
+    async ({ sourceFlatId, targetFlatIds }) => {
+      if (session?.role === 'employee') {
+        throw new Error('Employee login cannot bulk-apply flat material templates.');
+      }
+      const sourcePlan = (workspace.flatMaterialPlans || []).find((p) => p.flatId === sourceFlatId);
+      if (!sourcePlan) {
+        throw new Error('Save the tile schedule on the current flat first before copying.');
+      }
+      const uniqueTargets = Array.from(new Set(targetFlatIds)).filter(
+        (id) => id && id !== sourceFlatId
+      );
+      let updatedCount = 0;
+      for (const targetFlatId of uniqueTargets) {
+        const existingTarget = (workspace.flatMaterialPlans || []).find(
+          (p) => p.flatId === targetFlatId
+        );
+        await upsertFlatMaterialPlan({
+          flatId: targetFlatId,
+          tileItems: sourcePlan.tileItems.map((it) => ({ ...it })),
+          tilesStatus: existingTarget?.tilesStatus || 'pending',
+          cementStatus: existingTarget?.cementStatus || 'pending',
+          chemicalStatus: existingTarget?.chemicalStatus || 'pending',
+          cementBagsCount: existingTarget?.cementBagsCount ?? sourcePlan.cementBagsCount,
+          chemicalBagsCount: existingTarget?.chemicalBagsCount ?? sourcePlan.chemicalBagsCount,
+          checkedDate: existingTarget?.checkedDate || getTodayIso(),
+          remarks: existingTarget?.remarks || `Copied tile schedule from Flat ${sourcePlan.unitNumber}`,
+        });
+        updatedCount += 1;
+      }
+      return { updatedCount };
+    },
+    [session, workspace.flatMaterialPlans, upsertFlatMaterialPlan]
+  );
+
+  // --- QC Floor & Flat Quality Inspections ---
+  const saveQcInspection = useCallback<StoreContextValue['saveQcInspection']>(
+    async (input) => {
+      if (session?.role === 'employee') {
+        throw new Error('Employee login cannot log QC inspections.');
+      }
+      const flat = workspace.flats.find((f) => f.id === input.flatId);
+      if (!flat) throw new Error('Selected flat was not found.');
+      const proj = workspace.projects.find((p) => p.id === flat.projectId);
+      const twr = workspace.towers.find((t) => t.id === flat.towerId);
+      if (!proj || !twr) throw new Error('Project or tower not found for selected flat.');
+      if (
+        (session?.role === 'supervisor' || (session?.role === 'qc' && session.assignedTowerIds.length > 0)) &&
+        !canAccessTower(session, twr.id)
+      ) {
+        throw new Error('You do not have access to inspect this tower.');
+      }
+
+      const nowIso = new Date().toISOString();
+      const id = sanitizeId(`qci_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
+      const inspectorRole: 'admin' | 'supervisor' | 'qc' =
+        session?.role === 'qc'
+          ? 'qc'
+          : session?.role === 'supervisor'
+            ? 'supervisor'
+            : 'admin';
+      const inspectorName = clampString(
+        session?.displayName || user?.displayName || 'QC Inspector',
+        100
+      );
+
+      const record: QcInspectionRecord = {
+        id,
+        ownerId: ownerUid,
+        projectId: proj.id,
+        projectName: clampString(proj.name, 120) || 'Project',
+        towerId: twr.id,
+        towerName: clampString(twr.name, 80) || 'Tower',
+        flatId: flat.id,
+        floorNumber: flat.floorNumber,
+        floorLabel: clampString(flat.floorLabel || `Floor ${flat.floorNumber}`, 60),
+        unitNumber: flat.unitNumber,
+        zoneKey: clampString(input.zoneKey || 'general', 60) || 'general',
+        zoneLabel: clampString(input.zoneLabel || 'General Area', 80) || 'General Area',
+        inspectionDate: clampString(input.inspectionDate || getTodayIso(), 24),
+        inspectedAt: nowIso,
+        inspectorName,
+        inspectorRole,
+        status: input.status,
+        issueTitle: clampString(input.issueTitle, 140),
+        notes: clampString(input.notes, 600),
+        photoReportId: input.photoReportId ? clampString(input.photoReportId, 128) : '',
+        annotatedPhotoDataUrl: (input.annotatedPhotoDataUrl || '').slice(0, 435000),
+        rectifiedAt: input.status === 'rectified' ? nowIso : '',
+        rectifiedByName: input.status === 'rectified' ? inspectorName : '',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      const targetZone = flat.zones[input.zoneKey];
+      const shouldUpdateFlatZone = Boolean(targetZone);
+      const nextZones = shouldUpdateFlatZone
+        ? {
+            ...flat.zones,
+            [input.zoneKey]: {
+              ...targetZone,
+              ...(input.status === 'issue_raised'
+                ? {
+                    issueStatus: 'open' as const,
+                    issueReportedBy: inspectorName,
+                    issueReportedAt: nowIso,
+                    notes: clampString(
+                      [input.issueTitle, input.notes].filter(Boolean).join(' — '),
+                      300
+                    ) || targetZone.notes,
+                  }
+                : input.status === 'rectified'
+                  ? {
+                      issueStatus: 'rectified' as const,
+                      rectifiedAt: nowIso,
+                    }
+                  : {
+                      issueStatus:
+                        targetZone.issueStatus === 'open' ? ('rectified' as const) : targetZone.issueStatus,
+                    }),
+              updatedDate: record.inspectionDate,
+            },
+          }
+        : flat.zones;
+
+      if (cloudConnected) {
+        try {
+          await setDoc(doc(db, 'qc_inspections', id), {
+            ...stripUndefinedDeep(record),
+            ...tsCreate(),
+          });
+          if (shouldUpdateFlatZone) {
+            await updateDoc(doc(db, 'flats', flat.id), {
+              zones: stripUndefinedDeep(nextZones),
+              ...tsUpdate(),
+            });
+          }
+        } catch (err) {
+          handleCloudMutationError(err, OperationType.WRITE, `qc_inspections/${id}`);
+        }
+      }
+
+      setWorkspace((prev) => ({
+        ...prev,
+        qcInspections: [record, ...(prev.qcInspections || [])],
+        flats: shouldUpdateFlatZone
+          ? prev.flats.map((f) =>
+              f.id === flat.id ? { ...f, zones: nextZones, updatedAt: nowIso } : f
+            )
+          : prev.flats,
+      }));
+
+      return record;
+    },
+    [
+      cloudConnected,
+      ownerUid,
+      session,
+      user,
+      workspace.flats,
+      workspace.projects,
+      workspace.towers,
+      handleCloudMutationError,
+    ]
+  );
+
+  const updateQcInspectionStatus = useCallback<StoreContextValue['updateQcInspectionStatus']>(
+    async (inspectionId, status, resolvedNote) => {
+      if (session?.role === 'employee') {
+        throw new Error('Employee login cannot update QC inspection status.');
+      }
+      const existing = (workspace.qcInspections || []).find((q) => q.id === inspectionId);
+      if (!existing) return;
+      const nowIso = new Date().toISOString();
+      const actorName = clampString(session?.displayName || 'QC Inspector', 100);
+      const nextNotes = resolvedNote?.trim()
+        ? `${existing.notes ? `${existing.notes} | ` : ''}[${status.toUpperCase()}] ${resolvedNote.trim()}`.slice(0, 600)
+        : existing.notes;
+
+      if (cloudConnected) {
+        try {
+          await updateDoc(doc(db, 'qc_inspections', inspectionId), {
+            status,
+            notes: nextNotes,
+            ...(status === 'rectified'
+              ? { rectifiedAt: nowIso, rectifiedByName: actorName }
+              : {}),
+            ...tsUpdate(),
+          });
+        } catch (err) {
+          handleCloudMutationError(err, OperationType.UPDATE, `qc_inspections/${inspectionId}`);
+        }
+      }
+
+      const flat = workspace.flats.find((f) => f.id === existing.flatId);
+      const zone = flat?.zones?.[existing.zoneKey];
+      let updatedFlats = workspace.flats;
+      if (flat && zone && (status === 'rectified' || status === 'pass')) {
+        const nextZones = {
+          ...flat.zones,
+          [existing.zoneKey]: {
+            ...zone,
+            issueStatus: 'rectified' as const,
+            rectifiedAt: nowIso,
+          },
+        };
+        if (cloudConnected) {
+          try {
+            await updateDoc(doc(db, 'flats', flat.id), {
+              zones: stripUndefinedDeep(nextZones),
+              ...tsUpdate(),
+            });
+          } catch {
+            // Non-blocking zone sync
+          }
+        }
+        updatedFlats = workspace.flats.map((f) =>
+          f.id === flat.id ? { ...f, zones: nextZones, updatedAt: nowIso } : f
+        );
+      }
+
+      setWorkspace((prev) => ({
+        ...prev,
+        qcInspections: (prev.qcInspections || []).map((q) =>
+          q.id === inspectionId
+            ? {
+                ...q,
+                status,
+                notes: nextNotes,
+                ...(status === 'rectified'
+                  ? { rectifiedAt: nowIso, rectifiedByName: actorName }
+                  : {}),
+                updatedAt: nowIso,
+              }
+            : q
+        ),
+        flats: updatedFlats,
+      }));
+    },
+    [cloudConnected, session, workspace.flats, workspace.qcInspections, handleCloudMutationError]
+  );
+
+  const deleteQcInspection = useCallback<StoreContextValue['deleteQcInspection']>(
+    async (inspectionId) => {
+      if (session && session.role !== 'admin') {
+        throw new Error('Only Admin can delete QC inspection logs.');
+      }
+      if (cloudConnected) {
+        try {
+          await deleteDoc(doc(db, 'qc_inspections', inspectionId));
+        } catch (err) {
+          handleCloudMutationError(err, OperationType.DELETE, `qc_inspections/${inspectionId}`);
+        }
+      }
+      setWorkspace((prev) => ({
+        ...prev,
+        qcInspections: (prev.qcInspections || []).filter((q) => q.id !== inspectionId),
+      }));
+    },
+    [cloudConnected, session, handleCloudMutationError]
   );
 
   const value = useMemo<StoreContextValue>(
@@ -6192,11 +8417,28 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       ...workspace,
       user,
       authReady,
+      googleSignedIn,
       cloudConnected,
       cloudLoading,
       syncError,
+      firestoreQuotaExceeded,
+      firestoreUpgradeUrl: FIRESTORE_UPGRADE_URL,
+      retryCloudSync,
+      effectiveBackend,
+      dbStatus,
+      dbToken,
+      mysqlSyncing,
+      mysqlVersion,
+      mysqlLastSavedAt,
+      storagePreference,
+      setStoragePreference,
+      refreshDbStatus,
+      refreshFromHostingerMySql,
+      syncHostingerToGoogleCloud,
+      importGoogleCloudToHostingerMySql,
       session,
       loginWithCredentials,
+      loginWithWorkspaceAuth,
       logoutSession,
       signInWithGoogle,
       signOutUser,
@@ -6265,16 +8507,49 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       updatePhotoReportStatus,
       deletePhotoInspectionReport,
       deletePhotoReportItem,
+      addCustomToolType,
+      removeCustomToolType,
+      upsertMachineryStockItem,
+      deleteMachineryStockItem,
+      issueBulkMachineryToSupervisor,
+      updateSupervisorBulkIssue,
+      deleteSupervisorBulkIssue,
+      addMachineryAllotment,
+      updateMachineryUsage,
+      reportMachineryWorkingStatus,
+      returnMachineryAllotment,
+      deleteMachineryAllotment,
+      upsertFlatMaterialPlan,
+      applyFlatMaterialTemplateToFlats,
+      saveQcInspection,
+      updateQcInspectionStatus,
+      deleteQcInspection,
     }),
     [
       workspace,
       user,
       authReady,
+      googleSignedIn,
       cloudConnected,
       cloudLoading,
       syncError,
+      firestoreQuotaExceeded,
+      retryCloudSync,
+      effectiveBackend,
+      dbStatus,
+      dbToken,
+      mysqlSyncing,
+      mysqlVersion,
+      mysqlLastSavedAt,
+      storagePreference,
+      setStoragePreference,
+      refreshDbStatus,
+      refreshFromHostingerMySql,
+      syncHostingerToGoogleCloud,
+      importGoogleCloudToHostingerMySql,
       session,
       loginWithCredentials,
+      loginWithWorkspaceAuth,
       logoutSession,
       signInWithGoogle,
       signOutUser,
@@ -6343,6 +8618,23 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       updatePhotoReportStatus,
       deletePhotoInspectionReport,
       deletePhotoReportItem,
+      addCustomToolType,
+      removeCustomToolType,
+      upsertMachineryStockItem,
+      deleteMachineryStockItem,
+      issueBulkMachineryToSupervisor,
+      updateSupervisorBulkIssue,
+      deleteSupervisorBulkIssue,
+      addMachineryAllotment,
+      updateMachineryUsage,
+      reportMachineryWorkingStatus,
+      returnMachineryAllotment,
+      deleteMachineryAllotment,
+      upsertFlatMaterialPlan,
+      applyFlatMaterialTemplateToFlats,
+      saveQcInspection,
+      updateQcInspectionStatus,
+      deleteQcInspection,
     ]
   );
 

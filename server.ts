@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { GoogleGenAI, Type } from '@google/genai';
 import { DevSecStore } from './server/devsecStore.ts';
 import { createDevSecRouter } from './server/devsecRoutes.ts';
+import { HostingerMySqlStore } from './server/mysqlDb.ts';
+import { createMySqlRouter } from './server/mysqlRoutes.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -183,13 +185,22 @@ async function generateOcrJsonWithFallback(
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '10mb' }));
+  app.use(express.json({ limit: '25mb' }));
 
   const devSecStore = new DevSecStore(__dirname);
   app.use('/api/devsec', createDevSecRouter(devSecStore));
 
-  app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, ocrConfigured: Boolean(getGeminiClient()) });
+  const mysqlStore = new HostingerMySqlStore();
+  app.use('/api/db', createMySqlRouter(mysqlStore, __dirname));
+
+  app.get('/api/health', async (_req, res) => {
+    const dbStatus = await mysqlStore.getStatus().catch(() => null);
+    res.json({
+      ok: true,
+      ocrConfigured: Boolean(getGeminiClient()),
+      mysqlConfigured: Boolean(dbStatus?.mysqlConfigured),
+      mysqlConnected: Boolean(dbStatus?.connected),
+    });
   });
 
   app.get('/api/maps/config', (_req, res) => {
